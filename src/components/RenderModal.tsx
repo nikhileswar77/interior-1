@@ -6,7 +6,17 @@ import {
   LIGHTING_PRESETS,
   WALL_PALETTE,
 } from '../lib/catalog';
-import type { BudgetBreakdown, RenderQuality, RenderSettings, SceneDocument } from '../types/scene';
+import { generateDesignReportPdf } from '../lib/pdfReport';
+import type {
+  BudgetBreakdown,
+  MeasurementUnit,
+  MoodboardDocument,
+  RenderOutputResolution,
+  RenderQuality,
+  RenderSettings,
+  SceneDocument,
+} from '../types/scene';
+import type { RenderCapabilities } from '../three/RoomViewport';
 
 interface RenderModalProps {
   open: boolean;
@@ -14,15 +24,27 @@ interface RenderModalProps {
   renderSettings?: RenderSettings;
   scene: SceneDocument;
   budget: BudgetBreakdown;
+  unit?: MeasurementUnit;
+  moodboard?: MoodboardDocument | null;
+  originalPhotoUrl?: string | null;
   beforeDataUrl?: string | null;
   onClose: () => void;
-  onCapture: (quality: RenderQuality) => string | null;
+  onCapture: (quality: RenderQuality, resolution?: RenderOutputResolution) => string | null;
+  onCaptureAdditionalViews?: (quality: RenderQuality) => { label: string; dataUrl: string }[];
+  getCapabilities?: () => RenderCapabilities;
+  onOpenFullCompare?: () => void;
 }
 
 const QUALITY_INFO: { id: RenderQuality; label: string; note: string }[] = [
-  { id: 'draft', label: 'Preview', note: 'Fast preview pass · 0.9× ratio' },
-  { id: 'high', label: 'High Quality', note: 'Crisp studio PBR · up to 1.75× ratio' },
-  { id: 'ultra', label: 'Presentation', note: 'Maximum sharpness · up to 2.5× ratio' },
+  { id: 'draft', label: 'Draft', note: 'Fast editing pass · 1024px shadows' },
+  { id: 'high', label: 'High Quality', note: 'Enhanced lighting, normal/AO maps & soft shadows' },
+  { id: 'ultra', label: 'Ultra Presentation', note: 'Max practical PBR shadows, IBL & glass transmission' },
+];
+
+const RESOLUTION_INFO: { id: RenderOutputResolution; label: string }[] = [
+  { id: 'viewport', label: 'Viewport' },
+  { id: '1080p', label: '1080p' },
+  { id: '4k', label: '4K' },
 ];
 
 function escapeHtml(value: string): string {
@@ -240,11 +262,18 @@ export function RenderModal({
   renderSettings,
   scene,
   budget,
+  unit = 'metric',
+  moodboard,
+  originalPhotoUrl,
   beforeDataUrl,
   onClose,
   onCapture,
+  onCaptureAdditionalViews,
+  getCapabilities,
+  onOpenFullCompare,
 }: RenderModalProps) {
   const [quality, setQuality] = useState<RenderQuality>(defaultQuality);
+  const [resolution, setResolution] = useState<RenderOutputResolution>('1080p');
   const [dataUrl, setDataUrl] = useState<string | null>(null);
   const [capturing, setCapturing] = useState(false);
   const [captureStage, setCaptureStage] = useState('Preparing lighting & tone mapping…');
@@ -253,16 +282,27 @@ export function RenderModal({
   const [splitPct, setSplitPct] = useState(50);
   const [reportNotice, setReportNotice] = useState<string | null>(null);
 
-  const runCapture = (q: RenderQuality) => {
+  const caps = open && getCapabilities ? getCapabilities() : null;
+
+  const runCapture = (q: RenderQuality, res: RenderOutputResolution = resolution) => {
     setQuality(q);
+    setResolution(res);
     setCapturing(true);
     setReportNotice(null);
-    setCaptureStage('Preparing lighting & tone mapping…');
+    setCaptureStage('Preparing lighting, PBR maps & tone mapping…');
     setProgressPct(35);
     window.setTimeout(() => {
-      setCaptureStage('Capturing high-resolution viewport frame…');
+      const resLabel =
+        res === '4k' && caps && !caps.supports4k
+          ? 'capped HD frame'
+          : res === '4k'
+            ? '3840×2160 frame'
+            : res === '1080p'
+              ? '1080p frame'
+              : 'viewport frame';
+      setCaptureStage(`Capturing ${resLabel}…`);
       setProgressPct(75);
-      const url = onCapture(q);
+      const url = onCapture(q, res);
       setDataUrl(url);
       setProgressPct(100);
       setCapturing(false);
@@ -274,7 +314,8 @@ export function RenderModal({
       setCompareMode(false);
       setSplitPct(50);
       setReportNotice(null);
-      runCapture(defaultQuality);
+      const initialRes: RenderOutputResolution = defaultQuality === 'ultra' ? '4k' : '1080p';
+      runCapture(defaultQuality, initialRes);
     } else {
       setDataUrl(null);
       setProgressPct(0);
@@ -291,7 +332,7 @@ export function RenderModal({
     if (!dataUrl) return;
     const link = document.createElement('a');
     link.href = dataUrl;
-    link.download = `${projectSlug}-${quality}.png`;
+    link.download = `${projectSlug}-${quality}-${resolution}.png`;
     link.click();
   };
 
@@ -307,7 +348,27 @@ export function RenderModal({
     link.click();
     link.remove();
     window.setTimeout(() => URL.revokeObjectURL(url), 1500);
-    setReportNotice(`Downloaded ${projectSlug}-presentation.html (open and Print → Save as PDF).`);
+    setReportNotice(`Downloaded ${projectSlug}-presentation.html.`);
+  };
+
+  const handleDownloadPdf = () => {
+    if (!dataUrl) return;
+    try {
+      const extraViews = onCaptureAdditionalViews ? onCaptureAdditionalViews(quality) : [];
+      const fileName = generateDesignReportPdf({
+        scene,
+        budget,
+        unit,
+        heroRenderUrl: dataUrl,
+        additionalViews: extraViews,
+        originalPhotoUrl,
+        moodboard,
+        qualityLabel,
+      });
+      setReportNotice(`Downloaded architectural PDF report: ${fileName}`);
+    } catch {
+      setReportNotice('Unable to build the PDF report right now. Please try again.');
+    }
   };
 
   return (
@@ -345,7 +406,7 @@ export function RenderModal({
             <button
               key={opt.id}
               type="button"
-              onClick={() => runCapture(opt.id)}
+              onClick={() => runCapture(opt.id, resolution)}
               className={`rounded-sm border px-3 py-1.5 text-left text-xs transition-colors cursor-pointer ${
                 quality === opt.id
                   ? 'border-[#1C1B19] bg-[#1C1B19] text-[#F6F4F0] dark:border-[#F2EFE9] dark:bg-[#F2EFE9] dark:text-[#131311]'
@@ -353,6 +414,28 @@ export function RenderModal({
               }`}
             >
               <span className="font-medium">{opt.label}</span>
+            </button>
+          ))}
+
+          <span className="mx-1 h-4 w-px bg-[#D8D1C6] dark:bg-[#3B3730]" aria-hidden="true" />
+
+          {RESOLUTION_INFO.map((resOpt) => (
+            <button
+              key={resOpt.id}
+              type="button"
+              onClick={() => runCapture(quality, resOpt.id)}
+              title={
+                resOpt.id === '4k' && caps && !caps.supports4k
+                  ? 'GPU reports limited resolution — adapts automatically'
+                  : `Capture at ${resOpt.label}`
+              }
+              className={`rounded-sm border px-2.5 py-1.5 font-mono text-[11px] font-medium transition-colors cursor-pointer ${
+                resolution === resOpt.id
+                  ? 'border-[#565A42] bg-[#565A42] text-[#F6F4F0] dark:border-[#B59C7A] dark:bg-[#B59C7A] dark:text-[#131311]'
+                  : 'border-[#D8D1C6] text-[#5F5B53] hover:bg-[#EFECE6] dark:border-[#3B3730] dark:text-[#A6A096] dark:hover:bg-[#24221E]'
+              }`}
+            >
+              {resOpt.label}
             </button>
           ))}
 
@@ -369,11 +452,15 @@ export function RenderModal({
               {compareMode ? 'Exit compare' : 'Before / After'}
             </button>
           )}
-
-          <span className="ml-auto text-[11px] text-[#5F5B53] dark:text-[#A6A096]">
-            {QUALITY_INFO.find((q) => q.id === quality)?.note}
-          </span>
         </div>
+        <p className="mt-2 text-[11px] text-[#5F5B53] dark:text-[#A6A096]">
+          {QUALITY_INFO.find((q) => q.id === quality)?.note}
+          {resolution === '4k' && caps && !caps.supports4k
+            ? ' · Adaptive cap active on this GPU/software renderer.'
+            : resolution === '4k'
+              ? ' · 3840×2160 export enabled.'
+              : ''}
+        </p>
 
         <div className="relative mt-4 flex aspect-[16/9] w-full items-center justify-center overflow-hidden border border-[#E0DAD0] bg-[#EAE6DE] dark:border-[#322F29] dark:bg-[#131311]">
           {capturing ? (
@@ -460,22 +547,35 @@ export function RenderModal({
               ? ` · ${renderSettings.shadowResolution}px shadows · ${Math.round(renderSettings.reflectionIntensity * 100)}% IBL.`
               : '.'}
           </p>
-          <div className="flex shrink-0 items-center gap-2">
-            <button
-              type="button"
-              onClick={onClose}
-              className="rounded-sm px-3 py-2 text-xs font-medium text-[#5F5B53] hover:text-[#1C1B19] dark:text-[#A6A096] whitespace-nowrap cursor-pointer"
-            >
-              Close
-            </button>
+          <div className="flex flex-wrap shrink-0 items-center gap-2">
+            {onOpenFullCompare && (
+              <button
+                type="button"
+                onClick={() => {
+                  onClose();
+                  onOpenFullCompare();
+                }}
+                className="rounded-sm border border-[#D8D1C6] bg-white px-3 py-2 text-xs font-medium text-[#1C1B19] hover:border-[#565A42] dark:border-[#3B3730] dark:bg-[#131311] dark:text-[#F2EFE9] whitespace-nowrap cursor-pointer"
+              >
+                Full Compare
+              </button>
+            )}
             <button
               type="button"
               disabled={!dataUrl}
               onClick={handleExportReport}
-              className="inline-flex items-center gap-1.5 rounded-sm border border-[#D8D1C6] bg-white px-3.5 py-2 text-xs font-medium text-[#1C1B19] transition-colors hover:border-[#565A42] disabled:opacity-45 dark:border-[#3B3730] dark:bg-[#131311] dark:text-[#F2EFE9] dark:hover:border-[#B59C7A] whitespace-nowrap cursor-pointer"
+              className="hidden sm:inline-flex items-center gap-1.5 rounded-sm border border-[#D8D1C6] bg-white px-3 py-2 text-xs font-medium text-[#1C1B19] transition-colors hover:border-[#565A42] disabled:opacity-45 dark:border-[#3B3730] dark:bg-[#131311] dark:text-[#F2EFE9] dark:hover:border-[#B59C7A] whitespace-nowrap cursor-pointer"
+            >
+              HTML
+            </button>
+            <button
+              type="button"
+              disabled={!dataUrl}
+              onClick={handleDownloadPdf}
+              className="inline-flex items-center gap-1.5 rounded-sm border border-[#565A42] bg-[#565A42] px-3.5 py-2 text-xs font-medium text-[#F6F4F0] transition-colors hover:bg-[#1C1B19] disabled:opacity-45 dark:border-[#B59C7A] dark:bg-[#B59C7A] dark:text-[#131311] whitespace-nowrap cursor-pointer"
             >
               <FileText className="h-3.5 w-3.5" />
-              Export Presentation
+              Download PDF
             </button>
             <button
               type="button"

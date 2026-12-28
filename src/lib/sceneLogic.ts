@@ -316,6 +316,42 @@ export function validateDesignCommand(raw: unknown): DesignCommand | null {
       if (typeof cmd.warmth === 'number' && Number.isFinite(cmd.warmth)) {
         result.warmth = clamp(cmd.warmth, 0, 1);
       }
+      if (typeof cmd.sunAzimuth === 'number' && Number.isFinite(cmd.sunAzimuth)) {
+        result.sunAzimuth = ((cmd.sunAzimuth % 360) + 360) % 360;
+      }
+      if (typeof cmd.sunElevation === 'number' && Number.isFinite(cmd.sunElevation)) {
+        result.sunElevation = clamp(cmd.sunElevation, 5, 85);
+      }
+      if (typeof cmd.sunIntensity === 'number' && Number.isFinite(cmd.sunIntensity)) {
+        result.sunIntensity = clamp(cmd.sunIntensity, 0, 2.2);
+      }
+      if (typeof cmd.ambientIntensity === 'number' && Number.isFinite(cmd.ambientIntensity)) {
+        result.ambientIntensity = clamp(cmd.ambientIntensity, 0.1, 1.5);
+      }
+      if (typeof cmd.ceilingLightIntensity === 'number' && Number.isFinite(cmd.ceilingLightIntensity)) {
+        result.ceilingLightIntensity = clamp(cmd.ceilingLightIntensity, 0, 2);
+      }
+      if (typeof cmd.pendantLightIntensity === 'number' && Number.isFinite(cmd.pendantLightIntensity)) {
+        result.pendantLightIntensity = clamp(cmd.pendantLightIntensity, 0, 2);
+      }
+      if (typeof cmd.spotLightIntensity === 'number' && Number.isFinite(cmd.spotLightIntensity)) {
+        result.spotLightIntensity = clamp(cmd.spotLightIntensity, 0, 2.5);
+      }
+      if (typeof cmd.artificialColorTemp === 'number' && Number.isFinite(cmd.artificialColorTemp)) {
+        result.artificialColorTemp = clamp(cmd.artificialColorTemp, 2000, 6500);
+      }
+      if (isValidHexColor(cmd.artificialColor)) {
+        result.artificialColor = cmd.artificialColor.trim();
+      }
+      if (typeof cmd.whiteBalance === 'number' && Number.isFinite(cmd.whiteBalance)) {
+        result.whiteBalance = clamp(cmd.whiteBalance, -1, 1);
+      }
+      if (typeof cmd.shadowSoftness === 'number' && Number.isFinite(cmd.shadowSoftness)) {
+        result.shadowSoftness = clamp(cmd.shadowSoftness, 1, 4);
+      }
+      if (cmd.qualityMode === 'preview' || cmd.qualityMode === 'high') {
+        result.qualityMode = cmd.qualityMode;
+      }
       return result;
     }
     case 'add_item': {
@@ -544,10 +580,40 @@ export function applyCommand(scene: SceneDocument, command: DesignCommand): Scen
         ...scene,
         updatedAt: now,
         lighting: {
+          ...scene.lighting,
           preset: command.preset ?? scene.lighting.preset,
           brightness: command.brightness ?? presetInfo?.brightness ?? scene.lighting.brightness,
           exposure: command.exposure ?? presetInfo?.exposure ?? scene.lighting.exposure,
           warmth: command.warmth ?? presetInfo?.warmth ?? scene.lighting.warmth,
+          sunAzimuth: command.sunAzimuth ?? presetInfo?.sunAzimuth ?? scene.lighting.sunAzimuth,
+          sunElevation: command.sunElevation ?? presetInfo?.sunElevation ?? scene.lighting.sunElevation,
+          sunIntensity: command.sunIntensity ?? presetInfo?.sunIntensity ?? scene.lighting.sunIntensity,
+          ambientIntensity:
+            command.ambientIntensity ?? presetInfo?.ambientIntensity ?? scene.lighting.ambientIntensity,
+          ceilingLightIntensity:
+            command.ceilingLightIntensity ??
+            presetInfo?.ceilingLightIntensity ??
+            scene.lighting.ceilingLightIntensity,
+          pendantLightIntensity:
+            command.pendantLightIntensity ??
+            presetInfo?.pendantLightIntensity ??
+            scene.lighting.pendantLightIntensity,
+          spotLightIntensity:
+            command.spotLightIntensity ??
+            presetInfo?.spotLightIntensity ??
+            scene.lighting.spotLightIntensity,
+          artificialColorTemp:
+            command.artificialColorTemp ??
+            presetInfo?.artificialColorTemp ??
+            scene.lighting.artificialColorTemp,
+          ...(command.artificialColor !== undefined
+            ? { artificialColor: command.artificialColor }
+            : command.preset
+              ? { artificialColor: undefined }
+              : {}),
+          whiteBalance: command.whiteBalance ?? scene.lighting.whiteBalance,
+          shadowSoftness: command.shadowSoftness ?? scene.lighting.shadowSoftness,
+          qualityMode: command.qualityMode ?? scene.lighting.qualityMode,
         },
       };
     }

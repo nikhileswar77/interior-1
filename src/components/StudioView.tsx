@@ -1,7 +1,9 @@
 import { useEffect, useRef, useState } from 'react';
 import {
   AlertTriangle,
+  ArrowLeftRight,
   Box,
+  Building2,
   Camera,
   Check,
   Copy,
@@ -54,6 +56,7 @@ import {
 import type {
   AiDesignMessage,
   AssetCatalogItem,
+  BuildingViewMode,
   CameraPresetId,
   CameraViewMode,
   CameraViewpoint,
@@ -65,10 +68,12 @@ import type {
   LightingPreset,
   MaterialType,
   MeasurementUnit,
+  MoodboardDocument,
   RenderQuality,
   RenderSettings,
   SceneDocument,
   SceneItem,
+  StaircaseConfig,
   StudioUiMode,
   TransformMode,
   WallConfig,
@@ -76,15 +81,19 @@ import type {
   WallSide,
   WallSurfaceType,
 } from '../types/scene';
+import { ensureMultiFloorBuilding, getFloorElevations, isMultiFloor, selectBuildingFloor } from '../lib/building';
 import { RoomViewport, type RoomViewportHandle } from '../three/RoomViewport';
+import { MATERIAL_TYPE_LIST, PBR_MATERIAL_PRESETS } from '../three/pbrMaterials';
 import { RenderModal } from './RenderModal';
+import { ComparisonModal } from './ComparisonModal';
 import { ArPreviewModal } from './ArPreviewModal';
 import { AssetThumb } from './AssetThumb';
 import { AssetPreviewModal } from './AssetPreviewModal';
 import { ColorMaterialPanel } from './ColorMaterialPanel';
 import { ImportModelModal } from './ImportModelModal';
+import { BuildingPanel } from './BuildingPanel';
 
-export type InspectorTab = 'scene' | 'room' | 'assets' | 'budget' | 'ai';
+export type InspectorTab = 'scene' | 'room' | 'build' | 'assets' | 'budget' | 'ai';
 
 interface StudioViewProps {
   scene: SceneDocument;
@@ -151,7 +160,10 @@ interface StudioViewProps {
   onUpdateWallSurface: (side: WallSide | 'all', patch: Partial<WallConfig>) => void;
   onUpdateFloorSurface: (patch: { colorTint?: string; roughness?: number }) => void;
   onImportCustomModel: (item: SceneItem) => void;
+  onReplaceScene: (next: SceneDocument) => void;
+  onOpenTwoStoreyDemo?: () => void;
   sourcePhotoUrl?: string | null;
+  activeMoodboard?: MoodboardDocument | null;
 }
 
 const AI_DESIGN_STYLES = [
@@ -184,15 +196,10 @@ const WALL_SURFACE_OPTIONS: { id: WallSurfaceType; label: string }[] = [
   { id: 'concrete', label: 'Concrete' },
 ];
 
-const MATERIAL_TYPE_OPTIONS: { id: MaterialType; label: string }[] = [
-  { id: 'default', label: 'Original' },
-  { id: 'fabric', label: 'Fabric' },
-  { id: 'leather', label: 'Leather' },
-  { id: 'velvet', label: 'Velvet' },
-  { id: 'wood', label: 'Wood' },
-  { id: 'metal', label: 'Metal' },
-  { id: 'glass', label: 'Glass' },
-];
+const MATERIAL_TYPE_OPTIONS: { id: MaterialType; label: string }[] = MATERIAL_TYPE_LIST.map((m) => ({
+  id: m.id,
+  label: m.label,
+}));
 
 const CAMERA_PRESET_OPTIONS: { id: CameraPresetId; label: string }[] = [
   { id: 'wide', label: 'Wide' },
@@ -265,11 +272,19 @@ export function StudioView({
   onUpdateWallSurface,
   onUpdateFloorSurface,
   onImportCustomModel,
+  onReplaceScene,
+  onOpenTwoStoreyDemo,
   sourcePhotoUrl,
+  activeMoodboard,
 }: StudioViewProps) {
   const viewportRef = useRef<RoomViewportHandle | null>(null);
   const [transformMode, setTransformMode] = useState<TransformMode>('translate');
   const [viewMode, setViewMode] = useState<CameraViewMode>('perspective');
+  const [buildingViewMode, setBuildingViewMode] = useState<BuildingViewMode>('floor');
+  const [explodeGap, setExplodeGap] = useState<number>(2.6);
+  const [selectedStairId, setSelectedStairId] = useState<string | null>(null);
+  const [previewStaircase, setPreviewStaircase] = useState<StaircaseConfig | null>(null);
+  const [walkLocationLabel, setWalkLocationLabel] = useState<string | null>(null);
   const [panelOpen, setPanelOpen] = useState(
     () => (typeof window !== 'undefined' ? window.innerWidth >= 1024 : true)
   );
@@ -279,6 +294,7 @@ export function StudioView({
   const [assetVariants, setAssetVariants] = useState<Record<string, string>>({});
   const [previewAsset, setPreviewAsset] = useState<AssetCatalogItem | null>(null);
   const [renderOpen, setRenderOpen] = useState(false);
+  const [compareOpen, setCompareOpen] = useState(false);
   const [arOpen, setArOpen] = useState(false);
   const [importOpen, setImportOpen] = useState(false);
   const [showCameraPresets, setShowCameraPresets] = useState(false);
@@ -462,6 +478,15 @@ export function StudioView({
           </button>
           <button
             type="button"
+            onClick={() => setCompareOpen(true)}
+            title="Before and after comparison slider"
+            className="inline-flex h-8 items-center gap-1.5 rounded-sm border border-[#D8D1C6] px-2.5 text-xs font-medium text-[#1C1B19] hover:bg-[#EFECE6] dark:border-[#3B3730] dark:text-[#F2EFE9] dark:hover:bg-[#24221E] whitespace-nowrap cursor-pointer"
+          >
+            <ArrowLeftRight className="h-3.5 w-3.5" />
+            <span className="hidden xl:inline">Compare</span>
+          </button>
+          <button
+            type="button"
             onClick={() => setRenderOpen(true)}
             className="inline-flex h-8 items-center gap-1.5 rounded-sm border border-[#D8D1C6] px-2.5 text-xs font-medium text-[#1C1B19] hover:bg-[#EFECE6] dark:border-[#3B3730] dark:text-[#F2EFE9] dark:hover:bg-[#24221E] whitespace-nowrap cursor-pointer"
           >
@@ -504,8 +529,12 @@ export function StudioView({
             ref={viewportRef}
             sceneDoc={scene}
             selectedItemId={selectedItemId}
+            selectedStairId={selectedStairId}
+            previewStaircase={previewStaircase}
             transformMode={transformMode}
             viewMode={viewMode}
+            buildingViewMode={buildingViewMode}
+            explodeGap={explodeGap}
             showGrid={showGrid}
             snapToGrid={snapToGrid}
             allowYAxis={uiMode === 'professional'}
@@ -513,8 +542,79 @@ export function StudioView({
             collidingIds={collisions.collidingIds}
             darkTheme={darkTheme}
             onSelectItem={onSelectItem}
+            onSelectStair={(stairId) => {
+              setSelectedStairId(stairId);
+              setActiveTab('build');
+              setPanelOpen(true);
+            }}
+            onWalkLocationChange={setWalkLocationLabel}
             onUpdateItemTransform={onUpdateItemTransform}
           />
+
+          {/* Multi-Storey Quick Floor Selector & Exploration Bar (solid, no backdrop-filter) */}
+          {isMultiFloor(scene) && !pendingAiProposal && (
+            <div className="absolute left-4 top-4 z-20 flex flex-wrap items-center gap-1.5 rounded-sm border border-[#D8D1C6] bg-[#F6F4F0]/95 p-1 shadow-sm dark:border-[#3B3730] dark:bg-[#1B1A17]/95">
+              <Building2 className="ml-1.5 h-3.5 w-3.5 text-[#8A7152] dark:text-[#B59C7A]" />
+              <select
+                aria-label="Active building floor"
+                value={scene.activeFloorId ?? scene.floors?.[0]?.id ?? ''}
+                onChange={(e) => {
+                  onReplaceScene(selectBuildingFloor(scene, e.target.value));
+                  setBuildingViewMode('floor');
+                }}
+                className="rounded-sm border border-[#D8D1C6] bg-white px-2 py-1 text-[11px] font-medium text-[#1C1B19] dark:border-[#3B3730] dark:bg-[#131311] dark:text-[#F2EFE9]"
+              >
+                {getFloorElevations(scene).map(({ floor }) => (
+                  <option key={floor.id} value={floor.id}>
+                    L{floor.levelIndex} · {floor.name}
+                  </option>
+                ))}
+              </select>
+              <div className="flex items-center gap-0.5 rounded-sm bg-[#EFECE6] p-0.5 dark:bg-[#24221E]">
+                {(
+                  [
+                    { id: 'floor', label: 'Floor' },
+                    { id: 'building', label: 'Building' },
+                    { id: 'exploded', label: 'Exploded' },
+                  ] as { id: BuildingViewMode; label: string }[]
+                ).map((m) => (
+                  <button
+                    key={m.id}
+                    type="button"
+                    onClick={() => setBuildingViewMode(m.id)}
+                    className={`rounded-sm px-2 py-0.5 text-[10px] font-medium cursor-pointer ${
+                      buildingViewMode === m.id
+                        ? 'bg-white text-[#1C1B19] dark:bg-[#131311] dark:text-[#F2EFE9]'
+                        : 'text-[#5F5B53] hover:text-[#1C1B19] dark:text-[#A6A096]'
+                    }`}
+                  >
+                    {m.label}
+                  </button>
+                ))}
+              </div>
+              {viewMode === 'walkthrough' && (
+                <div className="flex items-center gap-0.5 border-l border-[#D8D1C6] pl-1.5 dark:border-[#3B3730]">
+                  {getFloorElevations(scene).map(({ floor }) => (
+                    <button
+                      key={floor.id}
+                      type="button"
+                      onClick={() => {
+                        onReplaceScene(selectBuildingFloor(scene, floor.id));
+                        setBuildingViewMode('floor');
+                      }}
+                      className={`rounded-sm px-1.5 py-0.5 text-[10px] font-mono cursor-pointer ${
+                        floor.id === scene.activeFloorId
+                          ? 'bg-[#565A42] text-[#F6F4F0]'
+                          : 'text-[#5F5B53] hover:bg-[#EFECE6] dark:text-[#A6A096]'
+                      }`}
+                    >
+                      L{floor.levelIndex}
+                    </button>
+                  ))}
+                </div>
+              )}
+            </div>
+          )}
 
           {/* Live AI Proposal Approval Bar (Never overwrites scene without approval) */}
           {pendingAiProposal && (
@@ -565,10 +665,53 @@ export function StudioView({
             </div>
           )}
 
-          {/* Compact Walkthrough hint (only when active) */}
+          {/* Floating Confirm/Cancel banner during interactive staircase placement preview */}
+          {previewStaircase && !pendingAiProposal && (
+            <div className="absolute left-1/2 top-16 z-30 flex items-center gap-2 rounded-sm border border-[#565A42] bg-[#F6F4F0] px-3 py-2 shadow-md dark:border-[#B59C7A] dark:bg-[#1B1A17]">
+              <span className="text-[11px] font-medium text-[#1C1B19] dark:text-[#F2EFE9]">
+                Previewing {previewStaircase.type.replace('_', '-')} staircase
+              </span>
+              <button
+                type="button"
+                onClick={() => {
+                  const ensured = ensureMultiFloorBuilding(scene);
+                  onReplaceScene({
+                    ...ensured,
+                    staircases: [...(ensured.staircases ?? []), previewStaircase],
+                    updatedAt: new Date().toISOString(),
+                  });
+                  setSelectedStairId(previewStaircase.id);
+                  setPreviewStaircase(null);
+                }}
+                className="inline-flex items-center gap-1 rounded-sm bg-[#1C1B19] px-2.5 py-1 text-[11px] font-medium text-[#F6F4F0] hover:bg-[#565A42] dark:bg-[#F2EFE9] dark:text-[#131311] cursor-pointer"
+              >
+                <Check className="h-3 w-3" />
+                Confirm
+              </button>
+              <button
+                type="button"
+                onClick={() => setPreviewStaircase(null)}
+                className="rounded-sm border border-[#D8D1C6] px-2.5 py-1 text-[11px] font-medium text-[#5F5B53] hover:bg-[#EFECE6] dark:border-[#3B3730] dark:text-[#A6A096] cursor-pointer"
+              >
+                Cancel
+              </button>
+            </div>
+          )}
+
+          {/* Compact Walkthrough hint + live floor/stair location indicator */}
           {viewMode === 'walkthrough' && !pendingAiProposal && (
-            <div className="pointer-events-none absolute left-4 top-4 rounded-sm border border-[#E0DAD0] bg-[#F6F4F0]/95 px-3 py-2 text-xs text-[#1C1B19] dark:border-[#322F29] dark:bg-[#1B1A17]/95 dark:text-[#F2EFE9]">
-              Walkthrough active · Drag to look · WASD or Arrow keys to move
+            <div
+              className={`pointer-events-none absolute left-4 ${
+                isMultiFloor(scene) ? 'top-16' : 'top-4'
+              } z-20 flex flex-wrap items-center gap-2 rounded-sm border border-[#E0DAD0] bg-[#F6F4F0]/95 px-3 py-2 text-xs text-[#1C1B19] dark:border-[#322F29] dark:bg-[#1B1A17]/95 dark:text-[#F2EFE9]`}
+            >
+              {walkLocationLabel && (
+                <span className="font-mono text-[10px] font-medium uppercase tracking-wide text-[#565A42] dark:text-[#B59C7A]">
+                  {walkLocationLabel}
+                </span>
+              )}
+              {walkLocationLabel && <span className="text-[#CBC3B5] dark:text-[#3B3730]">|</span>}
+              <span>Drag to look · WASD or Arrow keys to walk &amp; climb stairs</span>
             </div>
           )}
 
@@ -720,9 +863,10 @@ export function StudioView({
         {panelOpen && (
           <aside className="absolute inset-y-0 right-0 z-30 flex w-full max-w-[340px] flex-col border-l border-[#E0DAD0] bg-[#F6F4F0] shadow-lg lg:static lg:shadow-none dark:border-[#322F29] dark:bg-[#1B1A17]">
             {/* Inspector Tabs */}
-            <div className="grid shrink-0 grid-cols-5 border-b border-[#E0DAD0] dark:border-[#322F29]">
+            <div className="grid shrink-0 grid-cols-6 border-b border-[#E0DAD0] dark:border-[#322F29]">
               {([
                 { id: 'room', label: 'Room', icon: Sliders },
+                { id: 'build', label: 'Build', icon: Building2 },
                 { id: 'scene', label: 'Item', icon: Layers },
                 { id: 'assets', label: 'Add', icon: Plus },
                 { id: 'budget', label: 'Cost', icon: Wallet },
@@ -735,7 +879,7 @@ export function StudioView({
                     key={tab.id}
                     type="button"
                     onClick={() => setActiveTab(tab.id)}
-                    className={`flex flex-col items-center justify-center gap-0.5 border-b-2 py-2.5 text-[11px] font-medium transition-colors whitespace-nowrap cursor-pointer ${
+                    className={`flex flex-col items-center justify-center gap-0.5 border-b-2 py-2.5 text-[10px] font-medium transition-colors whitespace-nowrap cursor-pointer ${
                       active
                         ? 'border-[#565A42] bg-white text-[#1C1B19] dark:border-[#B59C7A] dark:bg-[#131311] dark:text-[#F2EFE9]'
                         : 'border-transparent text-[#5F5B53] hover:text-[#1C1B19] dark:text-[#A6A096] dark:hover:text-[#F2EFE9]'
@@ -750,6 +894,36 @@ export function StudioView({
 
             {/* Inspector Body */}
             <div className="min-h-0 flex-1 overflow-y-auto p-4">
+              {/* BUILDING & STAIRCASE TAB */}
+              {activeTab === 'build' && (
+                <BuildingPanel
+                  scene={scene}
+                  unit={unit}
+                  buildingViewMode={buildingViewMode}
+                  explodeGap={explodeGap}
+                  selectedStairId={selectedStairId}
+                  previewStaircase={previewStaircase}
+                  onSelectStair={setSelectedStairId}
+                  onChangePreviewStaircase={setPreviewStaircase}
+                  onConfirmPreviewStaircase={() => {
+                    if (!previewStaircase) return;
+                    const ensured = ensureMultiFloorBuilding(scene);
+                    onReplaceScene({
+                      ...ensured,
+                      staircases: [...(ensured.staircases ?? []), previewStaircase],
+                      updatedAt: new Date().toISOString(),
+                    });
+                    setSelectedStairId(previewStaircase.id);
+                    setPreviewStaircase(null);
+                  }}
+                  onCancelPreviewStaircase={() => setPreviewStaircase(null)}
+                  onOpenTwoStoreyDemo={onOpenTwoStoreyDemo}
+                  onChangeViewMode={setBuildingViewMode}
+                  onChangeExplodeGap={setExplodeGap}
+                  onReplaceScene={onReplaceScene}
+                />
+              )}
+
               {/* ROOM TAB */}
               {activeTab === 'room' && (
                 <div className="space-y-6">
@@ -960,34 +1134,64 @@ export function StudioView({
                     )}
                   </section>
 
-                  {/* Lighting Preset */}
+                  {/* Advanced Lighting Simulator */}
                   <section className="border-t border-[#E0DAD0] pt-5 dark:border-[#322F29]">
-                    <div className="flex items-center justify-between">
+                    <div className="flex items-center justify-between gap-2">
                       <h3 className="text-xs font-medium text-[#1C1B19] dark:text-[#F2EFE9]">
-                        Lighting mood
+                        Lighting simulator
                       </h3>
-                      <button
-                        type="button"
-                        onClick={() => setAdvancedLighting((p) => !p)}
-                        className="text-[11px] font-medium text-[#565A42] hover:underline dark:text-[#B59C7A] cursor-pointer"
-                      >
-                        {advancedLighting ? 'Hide sliders' : 'Advanced'}
-                      </button>
+                      <div className="flex items-center gap-2">
+                        <div className="flex rounded-sm border border-[#D8D1C6] bg-[#EFECE6] p-0.5 dark:border-[#3B3730] dark:bg-[#24221E]">
+                          {(['preview', 'high'] as const).map((qm) => {
+                            const active = (scene.lighting.qualityMode ?? (renderSettings.quality === 'draft' ? 'preview' : 'high')) === qm;
+                            return (
+                              <button
+                                key={qm}
+                                type="button"
+                                onClick={() => {
+                                  onApplyCommand({ type: 'set_lighting', qualityMode: qm });
+                                  setRenderSettings((prev) => ({
+                                    ...prev,
+                                    quality: qm === 'preview' ? 'draft' : 'high',
+                                    shadowResolution: qm === 'preview' ? 1024 : 2048,
+                                    lightingQuality: qm === 'preview' ? 'standard' : 'enhanced',
+                                  }));
+                                }}
+                                className={`rounded-sm px-1.5 py-0.5 text-[10px] font-medium cursor-pointer ${
+                                  active
+                                    ? 'bg-white text-[#1C1B19] dark:bg-[#131311] dark:text-[#F2EFE9]'
+                                    : 'text-[#5F5B53] dark:text-[#A6A096]'
+                                }`}
+                              >
+                                {qm === 'preview' ? 'Preview' : 'High'}
+                              </button>
+                            );
+                          })}
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => setAdvancedLighting((p) => !p)}
+                          className="text-[11px] font-medium text-[#565A42] hover:underline dark:text-[#B59C7A] cursor-pointer"
+                        >
+                          {advancedLighting ? 'Hide' : 'Controls'}
+                        </button>
+                      </div>
                     </div>
-                    <div className="mt-2.5 grid grid-cols-2 gap-2">
+                    <div className="mt-2.5 grid grid-cols-2 gap-1.5">
                       {LIGHTING_PRESETS.map((lp) => {
                         const active = scene.lighting.preset === lp.id;
                         return (
                           <button
                             key={lp.id}
                             type="button"
+                            title={lp.description}
                             onClick={() =>
                               onApplyCommand({
                                 type: 'set_lighting',
                                 preset: lp.id as LightingPreset,
                               })
                             }
-                            className={`rounded-sm border px-2.5 py-2 text-left text-xs transition-colors cursor-pointer ${
+                            className={`rounded-sm border px-2.5 py-2 text-left text-[11px] transition-colors cursor-pointer ${
                               active
                                 ? 'border-[#1C1B19] bg-white font-medium text-[#1C1B19] dark:border-[#F2EFE9] dark:bg-[#131311] dark:text-[#F2EFE9]'
                                 : 'border-[#E0DAD0] text-[#5F5B53] hover:bg-white dark:border-[#322F29] dark:text-[#A6A096] dark:hover:bg-[#24221E]'
@@ -999,61 +1203,247 @@ export function StudioView({
                       })}
                     </div>
 
-                    {advancedLighting && (
-                      <div className="mt-4 space-y-3 text-xs">
-                        <label className="block">
-                          <span className="flex justify-between text-[#5F5B53] dark:text-[#A6A096]">
-                            <span>Brightness</span>
-                            <span className="font-mono tabular-nums">{scene.lighting.brightness.toFixed(2)}</span>
-                          </span>
-                          <input
-                            type="range"
-                            min="0.5"
-                            max="1.6"
-                            step="0.02"
-                            value={scene.lighting.brightness}
-                            onChange={(e) =>
-                              onApplyCommand({ type: 'set_lighting', brightness: Number(e.target.value) })
-                            }
-                            className="mt-1 w-full"
-                          />
-                        </label>
-                        <label className="block">
-                          <span className="flex justify-between text-[#5F5B53] dark:text-[#A6A096]">
-                            <span>Exposure</span>
-                            <span className="font-mono tabular-nums">{scene.lighting.exposure.toFixed(2)}</span>
-                          </span>
-                          <input
-                            type="range"
-                            min="0.75"
-                            max="1.45"
-                            step="0.02"
-                            value={scene.lighting.exposure}
-                            onChange={(e) =>
-                              onApplyCommand({ type: 'set_lighting', exposure: Number(e.target.value) })
-                            }
-                            className="mt-1 w-full"
-                          />
-                        </label>
-                        <label className="block">
-                          <span className="flex justify-between text-[#5F5B53] dark:text-[#A6A096]">
-                            <span>Colour warmth</span>
-                            <span className="font-mono tabular-nums">{Math.round(scene.lighting.warmth * 100)}%</span>
-                          </span>
-                          <input
-                            type="range"
-                            min="0"
-                            max="1"
-                            step="0.02"
-                            value={scene.lighting.warmth}
-                            onChange={(e) =>
-                              onApplyCommand({ type: 'set_lighting', warmth: Number(e.target.value) })
-                            }
-                            className="mt-1 w-full"
-                          />
-                        </label>
-                      </div>
-                    )}
+                    {advancedLighting && (() => {
+                      const presetInfo =
+                        LIGHTING_PRESETS.find((l) => l.id === scene.lighting.preset) ?? LIGHTING_PRESETS[0];
+                      const sunAz = scene.lighting.sunAzimuth ?? presetInfo.sunAzimuth;
+                      const sunEl = scene.lighting.sunElevation ?? presetInfo.sunElevation;
+                      const sunInt = scene.lighting.sunIntensity ?? presetInfo.sunIntensity;
+                      const ambInt = scene.lighting.ambientIntensity ?? presetInfo.ambientIntensity;
+                      const ceilInt = scene.lighting.ceilingLightIntensity ?? presetInfo.ceilingLightIntensity;
+                      const pendInt = scene.lighting.pendantLightIntensity ?? presetInfo.pendantLightIntensity;
+                      const spotInt = scene.lighting.spotLightIntensity ?? presetInfo.spotLightIntensity;
+                      const tempK = scene.lighting.artificialColorTemp ?? presetInfo.artificialColorTemp;
+                      return (
+                        <div className="mt-4 space-y-3 border-t border-[#EFECE6] pt-3 text-xs dark:border-[#2B2823]">
+                          <p className="text-[10px] font-medium uppercase tracking-[0.08em] text-[#8A7152]">
+                            Sunlight &amp; Atmosphere
+                          </p>
+                          <label className="block">
+                            <span className="flex justify-between text-[#5F5B53] dark:text-[#A6A096]">
+                              <span>Sun direction</span>
+                              <span className="font-mono tabular-nums">{Math.round(sunAz)}°</span>
+                            </span>
+                            <input
+                              type="range"
+                              min="0"
+                              max="360"
+                              step="2"
+                              value={sunAz}
+                              onChange={(e) =>
+                                onApplyCommand({ type: 'set_lighting', sunAzimuth: Number(e.target.value) })
+                              }
+                              className="mt-1 w-full"
+                            />
+                          </label>
+                          <label className="block">
+                            <span className="flex justify-between text-[#5F5B53] dark:text-[#A6A096]">
+                              <span>Sun elevation</span>
+                              <span className="font-mono tabular-nums">{Math.round(sunEl)}°</span>
+                            </span>
+                            <input
+                              type="range"
+                              min="6"
+                              max="82"
+                              step="1"
+                              value={sunEl}
+                              onChange={(e) =>
+                                onApplyCommand({ type: 'set_lighting', sunElevation: Number(e.target.value) })
+                              }
+                              className="mt-1 w-full"
+                            />
+                          </label>
+                          <label className="block">
+                            <span className="flex justify-between text-[#5F5B53] dark:text-[#A6A096]">
+                              <span>Sun intensity</span>
+                              <span className="font-mono tabular-nums">{sunInt.toFixed(2)}×</span>
+                            </span>
+                            <input
+                              type="range"
+                              min="0.05"
+                              max="2.2"
+                              step="0.05"
+                              value={sunInt}
+                              onChange={(e) =>
+                                onApplyCommand({ type: 'set_lighting', sunIntensity: Number(e.target.value) })
+                              }
+                              className="mt-1 w-full"
+                            />
+                          </label>
+                          <label className="block">
+                            <span className="flex justify-between text-[#5F5B53] dark:text-[#A6A096]">
+                              <span>Ambient fill</span>
+                              <span className="font-mono tabular-nums">{ambInt.toFixed(2)}×</span>
+                            </span>
+                            <input
+                              type="range"
+                              min="0.1"
+                              max="1.5"
+                              step="0.04"
+                              value={ambInt}
+                              onChange={(e) =>
+                                onApplyCommand({ type: 'set_lighting', ambientIntensity: Number(e.target.value) })
+                              }
+                              className="mt-1 w-full"
+                            />
+                          </label>
+
+                          <p className="pt-2 text-[10px] font-medium uppercase tracking-[0.08em] text-[#8A7152]">
+                            Artificial Fixtures
+                          </p>
+                          <label className="block">
+                            <span className="flex justify-between text-[#5F5B53] dark:text-[#A6A096]">
+                              <span>Ceiling lights</span>
+                              <span className="font-mono tabular-nums">{ceilInt.toFixed(2)}×</span>
+                            </span>
+                            <input
+                              type="range"
+                              min="0"
+                              max="2"
+                              step="0.05"
+                              value={ceilInt}
+                              onChange={(e) =>
+                                onApplyCommand({ type: 'set_lighting', ceilingLightIntensity: Number(e.target.value) })
+                              }
+                              className="mt-1 w-full"
+                            />
+                          </label>
+                          <label className="block">
+                            <span className="flex justify-between text-[#5F5B53] dark:text-[#A6A096]">
+                              <span>Pendant lights</span>
+                              <span className="font-mono tabular-nums">{pendInt.toFixed(2)}×</span>
+                            </span>
+                            <input
+                              type="range"
+                              min="0"
+                              max="2"
+                              step="0.05"
+                              value={pendInt}
+                              onChange={(e) =>
+                                onApplyCommand({ type: 'set_lighting', pendantLightIntensity: Number(e.target.value) })
+                              }
+                              className="mt-1 w-full"
+                            />
+                          </label>
+                          <label className="block">
+                            <span className="flex justify-between text-[#5F5B53] dark:text-[#A6A096]">
+                              <span>Spotlights</span>
+                              <span className="font-mono tabular-nums">{spotInt.toFixed(2)}×</span>
+                            </span>
+                            <input
+                              type="range"
+                              min="0"
+                              max="2.5"
+                              step="0.05"
+                              value={spotInt}
+                              onChange={(e) =>
+                                onApplyCommand({ type: 'set_lighting', spotLightIntensity: Number(e.target.value) })
+                              }
+                              className="mt-1 w-full"
+                            />
+                          </label>
+                          <label className="block">
+                            <span className="flex justify-between text-[#5F5B53] dark:text-[#A6A096]">
+                              <span>Colour temperature</span>
+                              <span className="font-mono tabular-nums">{Math.round(tempK)} K</span>
+                            </span>
+                            <input
+                              type="range"
+                              min="2000"
+                              max="6500"
+                              step="50"
+                              value={tempK}
+                              onChange={(e) =>
+                                onApplyCommand({ type: 'set_lighting', artificialColorTemp: Number(e.target.value) })
+                              }
+                              className="mt-1 w-full"
+                            />
+                          </label>
+                          <div className="flex items-center justify-between pt-1">
+                            <span className="text-[#5F5B53] dark:text-[#A6A096]">Fixture light tint</span>
+                            <div className="flex items-center gap-1.5">
+                              <input
+                                type="color"
+                                aria-label="Custom artificial light colour"
+                                value={scene.lighting.artificialColor ?? '#FFE6BF'}
+                                onChange={(e) =>
+                                  onApplyCommand({ type: 'set_lighting', artificialColor: e.target.value })
+                                }
+                                className="h-6 w-8 cursor-pointer rounded-sm border border-[#D8D1C6] bg-transparent p-0"
+                              />
+                              {scene.lighting.artificialColor && (
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    onApplyCommand({ type: 'set_lighting', preset: scene.lighting.preset })
+                                  }
+                                  className="text-[10px] text-[#8A7152] hover:underline cursor-pointer"
+                                >
+                                  Reset
+                                </button>
+                              )}
+                            </div>
+                          </div>
+                          <label className="block border-t border-[#EFECE6] pt-2 dark:border-[#2B2823]">
+                            <span className="flex justify-between text-[#5F5B53] dark:text-[#A6A096]">
+                              <span>Exposure</span>
+                              <span className="font-mono tabular-nums">{scene.lighting.exposure.toFixed(2)}</span>
+                            </span>
+                            <input
+                              type="range"
+                              min="0.75"
+                              max="1.45"
+                              step="0.02"
+                              value={scene.lighting.exposure}
+                              onChange={(e) =>
+                                onApplyCommand({ type: 'set_lighting', exposure: Number(e.target.value) })
+                              }
+                              className="mt-1 w-full"
+                            />
+                          </label>
+                          <label className="block">
+                            <span className="flex justify-between text-[#5F5B53] dark:text-[#A6A096]">
+                              <span>White balance</span>
+                              <span className="font-mono tabular-nums">
+                                {(scene.lighting.whiteBalance ?? 0) === 0
+                                  ? 'Neutral'
+                                  : (scene.lighting.whiteBalance ?? 0) > 0
+                                    ? `Warm +${Math.round((scene.lighting.whiteBalance ?? 0) * 100)}%`
+                                    : `Cool ${Math.round((scene.lighting.whiteBalance ?? 0) * 100)}%`}
+                              </span>
+                            </span>
+                            <input
+                              type="range"
+                              min="-1"
+                              max="1"
+                              step="0.05"
+                              value={scene.lighting.whiteBalance ?? 0}
+                              onChange={(e) =>
+                                onApplyCommand({ type: 'set_lighting', whiteBalance: Number(e.target.value) })
+                              }
+                              className="mt-1 w-full"
+                            />
+                          </label>
+                          <label className="block">
+                            <span className="flex justify-between text-[#5F5B53] dark:text-[#A6A096]">
+                              <span>Shadow softness</span>
+                              <span className="font-mono tabular-nums">{(scene.lighting.shadowSoftness ?? 2.4).toFixed(1)}</span>
+                            </span>
+                            <input
+                              type="range"
+                              min="1"
+                              max="4"
+                              step="0.2"
+                              value={scene.lighting.shadowSoftness ?? 2.4}
+                              onChange={(e) =>
+                                onApplyCommand({ type: 'set_lighting', shadowSoftness: Number(e.target.value) })
+                              }
+                              className="mt-1 w-full"
+                            />
+                          </label>
+                        </div>
+                      );
+                    })()}
                   </section>
 
                   {/* Ceiling Finish */}
@@ -1112,10 +1502,17 @@ export function StudioView({
                                 : 'border-[#E0DAD0] text-[#5F5B53] dark:border-[#322F29] dark:text-[#A6A096]'
                             }`}
                           >
-                            {q === 'draft' ? 'Preview' : q === 'high' ? 'High' : 'Ultra'}
+                            {q === 'draft' ? 'Draft' : q === 'high' ? 'High' : 'Ultra'}
                           </button>
                         ))}
                       </div>
+                      <p className="text-[10px] leading-snug text-[#5F5B53] dark:text-[#A6A096]">
+                        {renderSettings.quality === 'draft'
+                          ? 'Fast editing · standard shadows & 512px textures.'
+                          : renderSettings.quality === 'high'
+                            ? 'Balanced PBR · normal/AO maps, soft shadows & reflections.'
+                            : 'Ultra Presentation · max shadows, 1024px floors & glass transmission.'}
+                      </p>
                       {uiMode === 'professional' && (
                         <div className="space-y-2.5 text-[11px]">
                           <div className="flex items-center justify-between">
@@ -1433,79 +1830,231 @@ export function StudioView({
                               </div>
                             </div>
 
-                            {uiMode === 'professional' && (
-                              <div className="space-y-2 text-[11px]">
-                                <label className="block">
-                                  <span className="flex justify-between text-[#5F5B53] dark:text-[#A6A096]">
-                                    <span>Roughness</span>
-                                    <span className="font-mono tabular-nums">
-                                      {Math.round((selectedItem.materialOverride?.roughness ?? 0.65) * 100)}%
+                            {uiMode === 'professional' && (() => {
+                              const ov = selectedItem.materialOverride;
+                              const activeMatType = ov?.materialType ?? 'default';
+                              const activePreset = PBR_MATERIAL_PRESETS[activeMatType] ?? PBR_MATERIAL_PRESETS.default;
+                              const isGlass = activeMatType === 'glass';
+                              return (
+                                <div className="space-y-2 text-[11px]">
+                                  <label className="block">
+                                    <span className="flex justify-between text-[#5F5B53] dark:text-[#A6A096]">
+                                      <span>Roughness</span>
+                                      <span className="font-mono tabular-nums">
+                                        {Math.round((ov?.roughness ?? activePreset.roughness) * 100)}%
+                                      </span>
                                     </span>
-                                  </span>
-                                  <input
-                                    type="range"
-                                    min="0.05"
-                                    max="1"
-                                    step="0.02"
-                                    disabled={selectedItem.locked}
-                                    value={selectedItem.materialOverride?.roughness ?? 0.65}
-                                    onChange={(e) =>
-                                      onUpdateItemMaterial(selectedItem.id, {
-                                        ...selectedItem.materialOverride,
-                                        roughness: Number(e.target.value),
-                                      })
-                                    }
-                                    className="mt-0.5 w-full"
-                                  />
-                                </label>
-                                <label className="block">
-                                  <span className="flex justify-between text-[#5F5B53] dark:text-[#A6A096]">
-                                    <span>Metalness</span>
-                                    <span className="font-mono tabular-nums">
-                                      {Math.round((selectedItem.materialOverride?.metalness ?? 0.05) * 100)}%
+                                    <input
+                                      type="range"
+                                      min="0"
+                                      max="1"
+                                      step="0.02"
+                                      disabled={selectedItem.locked}
+                                      value={ov?.roughness ?? activePreset.roughness}
+                                      onChange={(e) =>
+                                        onUpdateItemMaterial(selectedItem.id, {
+                                          ...ov,
+                                          roughness: Number(e.target.value),
+                                        })
+                                      }
+                                      className="mt-0.5 w-full"
+                                    />
+                                  </label>
+                                  <label className="block">
+                                    <span className="flex justify-between text-[#5F5B53] dark:text-[#A6A096]">
+                                      <span>Metalness</span>
+                                      <span className="font-mono tabular-nums">
+                                        {Math.round((ov?.metalness ?? activePreset.metalness) * 100)}%
+                                      </span>
                                     </span>
-                                  </span>
-                                  <input
-                                    type="range"
-                                    min="0"
-                                    max="1"
-                                    step="0.02"
-                                    disabled={selectedItem.locked}
-                                    value={selectedItem.materialOverride?.metalness ?? 0.05}
-                                    onChange={(e) =>
-                                      onUpdateItemMaterial(selectedItem.id, {
-                                        ...selectedItem.materialOverride,
-                                        metalness: Number(e.target.value),
-                                      })
-                                    }
-                                    className="mt-0.5 w-full"
-                                  />
-                                </label>
-                                <label className="block">
-                                  <span className="flex justify-between text-[#5F5B53] dark:text-[#A6A096]">
-                                    <span>Opacity</span>
-                                    <span className="font-mono tabular-nums">
-                                      {Math.round((selectedItem.materialOverride?.opacity ?? 1) * 100)}%
+                                    <input
+                                      type="range"
+                                      min="0"
+                                      max="1"
+                                      step="0.02"
+                                      disabled={selectedItem.locked}
+                                      value={ov?.metalness ?? activePreset.metalness}
+                                      onChange={(e) =>
+                                        onUpdateItemMaterial(selectedItem.id, {
+                                          ...ov,
+                                          metalness: Number(e.target.value),
+                                        })
+                                      }
+                                      className="mt-0.5 w-full"
+                                    />
+                                  </label>
+                                  {!isGlass && activeMatType !== 'default' && (
+                                    <>
+                                      <label className="block">
+                                        <span className="flex justify-between text-[#5F5B53] dark:text-[#A6A096]">
+                                          <span>Texture scale</span>
+                                          <span className="font-mono tabular-nums">
+                                            {(ov?.textureScale ?? 1).toFixed(2)}×
+                                          </span>
+                                        </span>
+                                        <input
+                                          type="range"
+                                          min="0.25"
+                                          max="4"
+                                          step="0.05"
+                                          disabled={selectedItem.locked}
+                                          value={ov?.textureScale ?? 1}
+                                          onChange={(e) =>
+                                            onUpdateItemMaterial(selectedItem.id, {
+                                              ...ov,
+                                              textureScale: Number(e.target.value),
+                                            })
+                                          }
+                                          className="mt-0.5 w-full"
+                                        />
+                                      </label>
+                                      <label className="block">
+                                        <span className="flex justify-between text-[#5F5B53] dark:text-[#A6A096]">
+                                          <span>Normal relief</span>
+                                          <span className="font-mono tabular-nums">
+                                            {(ov?.normalScale ?? activePreset.normalScale).toFixed(2)}
+                                          </span>
+                                        </span>
+                                        <input
+                                          type="range"
+                                          min="0"
+                                          max="2"
+                                          step="0.05"
+                                          disabled={selectedItem.locked}
+                                          value={ov?.normalScale ?? activePreset.normalScale}
+                                          onChange={(e) =>
+                                            onUpdateItemMaterial(selectedItem.id, {
+                                              ...ov,
+                                              normalScale: Number(e.target.value),
+                                            })
+                                          }
+                                          className="mt-0.5 w-full"
+                                        />
+                                      </label>
+                                      <label className="block">
+                                        <span className="flex justify-between text-[#5F5B53] dark:text-[#A6A096]">
+                                          <span>Clearcoat sheen</span>
+                                          <span className="font-mono tabular-nums">
+                                            {Math.round((ov?.clearcoat ?? activePreset.clearcoat ?? 0) * 100)}%
+                                          </span>
+                                        </span>
+                                        <input
+                                          type="range"
+                                          min="0"
+                                          max="1"
+                                          step="0.02"
+                                          disabled={selectedItem.locked}
+                                          value={ov?.clearcoat ?? activePreset.clearcoat ?? 0}
+                                          onChange={(e) =>
+                                            onUpdateItemMaterial(selectedItem.id, {
+                                              ...ov,
+                                              clearcoat: Number(e.target.value),
+                                            })
+                                          }
+                                          className="mt-0.5 w-full"
+                                        />
+                                      </label>
+                                      <label className="block">
+                                        <span className="flex justify-between text-[#5F5B53] dark:text-[#A6A096]">
+                                          <span>Micro AO depth</span>
+                                          <span className="font-mono tabular-nums">
+                                            {Math.round((ov?.aoStrength ?? activePreset.aoIntensity) * 100)}%
+                                          </span>
+                                        </span>
+                                        <input
+                                          type="range"
+                                          min="0"
+                                          max="1.5"
+                                          step="0.05"
+                                          disabled={selectedItem.locked}
+                                          value={ov?.aoStrength ?? activePreset.aoIntensity}
+                                          onChange={(e) =>
+                                            onUpdateItemMaterial(selectedItem.id, {
+                                              ...ov,
+                                              aoStrength: Number(e.target.value),
+                                            })
+                                          }
+                                          className="mt-0.5 w-full"
+                                        />
+                                      </label>
+                                    </>
+                                  )}
+                                  {isGlass && (
+                                    <>
+                                      <label className="block">
+                                        <span className="flex justify-between text-[#5F5B53] dark:text-[#A6A096]">
+                                          <span>Transmission</span>
+                                          <span className="font-mono tabular-nums">
+                                            {Math.round((ov?.transmission ?? activePreset.transmission ?? 0.92) * 100)}%
+                                          </span>
+                                        </span>
+                                        <input
+                                          type="range"
+                                          min="0"
+                                          max="1"
+                                          step="0.02"
+                                          disabled={selectedItem.locked}
+                                          value={ov?.transmission ?? activePreset.transmission ?? 0.92}
+                                          onChange={(e) =>
+                                            onUpdateItemMaterial(selectedItem.id, {
+                                              ...ov,
+                                              transmission: Number(e.target.value),
+                                            })
+                                          }
+                                          className="mt-0.5 w-full"
+                                        />
+                                      </label>
+                                      <label className="block">
+                                        <span className="flex justify-between text-[#5F5B53] dark:text-[#A6A096]">
+                                          <span>IOR refraction</span>
+                                          <span className="font-mono tabular-nums">
+                                            {(ov?.ior ?? activePreset.ior ?? 1.52).toFixed(2)}
+                                          </span>
+                                        </span>
+                                        <input
+                                          type="range"
+                                          min="1.0"
+                                          max="2.2"
+                                          step="0.02"
+                                          disabled={selectedItem.locked}
+                                          value={ov?.ior ?? activePreset.ior ?? 1.52}
+                                          onChange={(e) =>
+                                            onUpdateItemMaterial(selectedItem.id, {
+                                              ...ov,
+                                              ior: Number(e.target.value),
+                                            })
+                                          }
+                                          className="mt-0.5 w-full"
+                                        />
+                                      </label>
+                                    </>
+                                  )}
+                                  <label className="block">
+                                    <span className="flex justify-between text-[#5F5B53] dark:text-[#A6A096]">
+                                      <span>Opacity</span>
+                                      <span className="font-mono tabular-nums">
+                                        {Math.round((ov?.opacity ?? 1) * 100)}%
+                                      </span>
                                     </span>
-                                  </span>
-                                  <input
-                                    type="range"
-                                    min="0.2"
-                                    max="1"
-                                    step="0.02"
-                                    disabled={selectedItem.locked}
-                                    value={selectedItem.materialOverride?.opacity ?? 1}
-                                    onChange={(e) =>
-                                      onUpdateItemMaterial(selectedItem.id, {
-                                        ...selectedItem.materialOverride,
-                                        opacity: Number(e.target.value),
-                                      })
-                                    }
-                                    className="mt-0.5 w-full"
-                                  />
-                                </label>
-                              </div>
-                            )}
+                                    <input
+                                      type="range"
+                                      min="0.1"
+                                      max="1"
+                                      step="0.02"
+                                      disabled={selectedItem.locked}
+                                      value={ov?.opacity ?? 1}
+                                      onChange={(e) =>
+                                        onUpdateItemMaterial(selectedItem.id, {
+                                          ...ov,
+                                          opacity: Number(e.target.value),
+                                        })
+                                      }
+                                      className="mt-0.5 w-full"
+                                    />
+                                  </label>
+                                </div>
+                              );
+                            })()}
                           </div>
                         )}
                       </div>
@@ -2373,9 +2922,46 @@ export function StudioView({
         renderSettings={renderSettings}
         scene={scene}
         budget={budget}
+        unit={unit}
+        moodboard={activeMoodboard}
+        originalPhotoUrl={sourcePhotoUrl}
         beforeDataUrl={sourcePhotoUrl ?? beforeSnapshot}
         onClose={() => setRenderOpen(false)}
-        onCapture={(q) => viewportRef.current?.renderSnapshot(q) ?? null}
+        onCapture={(q, res) => viewportRef.current?.renderSnapshot(q, res) ?? null}
+        getCapabilities={() =>
+          viewportRef.current?.getRenderCapabilities() ?? {
+            isSoftwareGl: true,
+            maxTextureSize: 2048,
+            supports4k: false,
+            supportsTransmission: false,
+          }
+        }
+        onCaptureAdditionalViews={(q) => {
+          const vp = viewportRef.current;
+          if (!vp) return [];
+          const views: { label: string; dataUrl: string }[] = [];
+          if (isMultiFloor(scene)) {
+            const bldg = vp.captureBuildingSnapshot('building', q);
+            if (bldg) views.push({ label: 'Full Multi-Storey Building', dataUrl: bldg });
+            const exp = vp.captureBuildingSnapshot('exploded', q);
+            if (exp) views.push({ label: 'Exploded Level View', dataUrl: exp });
+          } else {
+            const eye = vp.capturePresetSnapshot('eye_level', q);
+            if (eye) views.push({ label: 'Eye-Level Perspective', dataUrl: eye });
+            const corner = vp.capturePresetSnapshot('corner', q);
+            if (corner) views.push({ label: 'Corner Architectural View', dataUrl: corner });
+          }
+          return views;
+        }}
+        onOpenFullCompare={() => setCompareOpen(true)}
+      />
+      <ComparisonModal
+        open={compareOpen}
+        projectName={scene.name}
+        originalPhotoUrl={sourcePhotoUrl}
+        baselineSnapshotUrl={beforeSnapshot}
+        onCaptureLiveRender={() => viewportRef.current?.renderSnapshot(renderSettings.quality) ?? null}
+        onClose={() => setCompareOpen(false)}
       />
       <ArPreviewModal
         open={arOpen}

@@ -4,11 +4,100 @@ import type { CeilingFinishId, FlooringMaterialId, WallSurfaceType } from '../ty
 export interface ProceduralTextureSet {
   map: THREE.CanvasTexture;
   bumpMap: THREE.CanvasTexture;
+  normalMap: THREE.CanvasTexture;
+  aoMap: THREE.CanvasTexture;
   roughnessMap?: THREE.CanvasTexture;
   dispose: () => void;
 }
 
-function configureTexture(
+/**
+ * Converts a grayscale height/bump canvas into a seamless tangent-space
+ * OpenGL normal map (RGB = +X right, +Y up, +Z out) via 3x3 Sobel filter.
+ */
+export function heightToNormalCanvas(
+  heightCanvas: HTMLCanvasElement,
+  strength = 2.0
+): HTMLCanvasElement {
+  const w = heightCanvas.width;
+  const h = heightCanvas.height;
+  const srcCtx = heightCanvas.getContext('2d');
+  const out = document.createElement('canvas');
+  out.width = w;
+  out.height = h;
+  const dstCtx = out.getContext('2d');
+  if (!srcCtx || !dstCtx) return out;
+
+  const src = srcCtx.getImageData(0, 0, w, h).data;
+  const dstImg = dstCtx.createImageData(w, h);
+  const dst = dstImg.data;
+
+  const sample = (x: number, y: number): number => {
+    const wx = ((x % w) + w) % w;
+    const wy = ((y % h) + h) % h;
+    return src[(wy * w + wx) * 4] / 255;
+  };
+
+  for (let y = 0; y < h; y++) {
+    for (let x = 0; x < w; x++) {
+      const tl = sample(x - 1, y - 1);
+      const t = sample(x, y - 1);
+      const tr = sample(x + 1, y - 1);
+      const l = sample(x - 1, y);
+      const r = sample(x + 1, y);
+      const bl = sample(x - 1, y + 1);
+      const b = sample(x, y + 1);
+      const br = sample(x + 1, y + 1);
+
+      const dX = (tr + 2 * r + br - (tl + 2 * l + bl)) * strength;
+      const dY = (bl + 2 * b + br - (tl + 2 * t + tr)) * strength;
+      const dZ = 1.0;
+      const invLen = 1 / Math.hypot(dX, dY, dZ);
+
+      const idx = (y * w + x) * 4;
+      dst[idx] = Math.round((-dX * invLen * 0.5 + 0.5) * 255);
+      dst[idx + 1] = Math.round((dY * invLen * 0.5 + 0.5) * 255);
+      dst[idx + 2] = Math.round((dZ * invLen * 0.5 + 0.5) * 255);
+      dst[idx + 3] = 255;
+    }
+  }
+  dstCtx.putImageData(dstImg, 0, 0);
+  return out;
+}
+
+/**
+ * Generates an ambient occlusion canvas from a height/bump canvas so seams,
+ * pores, grout lines, and recesses darken subtly under PBR lighting.
+ */
+export function heightToAoCanvas(
+  heightCanvas: HTMLCanvasElement,
+  contrast = 0.65
+): HTMLCanvasElement {
+  const w = heightCanvas.width;
+  const h = heightCanvas.height;
+  const srcCtx = heightCanvas.getContext('2d');
+  const out = document.createElement('canvas');
+  out.width = w;
+  out.height = h;
+  const dstCtx = out.getContext('2d');
+  if (!srcCtx || !dstCtx) return out;
+
+  const src = srcCtx.getImageData(0, 0, w, h).data;
+  const dstImg = dstCtx.createImageData(w, h);
+  const dst = dstImg.data;
+  for (let i = 0; i < src.length; i += 4) {
+    const hv = src[i] / 255;
+    const ao = Math.max(0.32, Math.min(1, 1 - (1 - hv) * contrast));
+    const v = Math.round(ao * 255);
+    dst[i] = v;
+    dst[i + 1] = v;
+    dst[i + 2] = v;
+    dst[i + 3] = 255;
+  }
+  dstCtx.putImageData(dstImg, 0, 0);
+  return out;
+}
+
+export function configureTexture(
   canvas: HTMLCanvasElement,
   isColor: boolean,
   anisotropy: number,
@@ -38,9 +127,10 @@ export function createFloorTextureSet(
   material: FlooringMaterialId,
   anisotropy: number,
   roomWidth: number,
-  roomLength: number
+  roomLength: number,
+  highRes = false
 ): ProceduralTextureSet {
-  const size = 512;
+  const size = highRes ? 1024 : 512;
   const colorCanvas = document.createElement('canvas');
   colorCanvas.width = size;
   colorCanvas.height = size;
@@ -301,16 +391,26 @@ export function createFloorTextureSet(
     }
   }
 
+  const normalCanvas = heightToNormalCanvas(bumpCanvas, material === 'honed_travertine' ? 2.4 : 1.9);
+  const aoCanvas = heightToAoCanvas(bumpCanvas, 0.55);
+
   const map = configureTexture(colorCanvas, true, anisotropy, repeatX, repeatY);
   const bumpMap = configureTexture(bumpCanvas, false, anisotropy, repeatX, repeatY);
+  const normalMap = configureTexture(normalCanvas, false, anisotropy, repeatX, repeatY);
+  const aoMap = configureTexture(aoCanvas, false, anisotropy, repeatX, repeatY);
+  aoMap.channel = 0;
   const roughnessMap = configureTexture(roughCanvas, false, anisotropy, repeatX, repeatY);
   return {
     map,
     bumpMap,
+    normalMap,
+    aoMap,
     roughnessMap,
     dispose: () => {
       map.dispose();
       bumpMap.dispose();
+      normalMap.dispose();
+      aoMap.dispose();
       roughnessMap.dispose();
     },
   };
@@ -318,9 +418,10 @@ export function createFloorTextureSet(
 
 export function createWallTextureSet(
   surfaceType: WallSurfaceType,
-  anisotropy: number
+  anisotropy: number,
+  highRes = false
 ): ProceduralTextureSet {
-  const size = 256;
+  const size = highRes ? 512 : 256;
   const colorCanvas = document.createElement('canvas');
   colorCanvas.width = size;
   colorCanvas.height = size;
@@ -499,14 +600,23 @@ export function createWallTextureSet(
     }
   }
 
+  const normalCanvas = heightToNormalCanvas(bumpCanvas, surfaceType === 'stone' || surfaceType === 'tiles' ? 2.6 : 1.6);
+  const aoCanvas = heightToAoCanvas(bumpCanvas, surfaceType === 'tiles' || surfaceType === 'wood' ? 0.62 : 0.42);
   const map = configureTexture(colorCanvas, true, anisotropy, rx, ry);
   const bumpMap = configureTexture(bumpCanvas, false, anisotropy, rx, ry);
+  const normalMap = configureTexture(normalCanvas, false, anisotropy, rx, ry);
+  const aoMap = configureTexture(aoCanvas, false, anisotropy, rx, ry);
+  aoMap.channel = 0;
   return {
     map,
     bumpMap,
+    normalMap,
+    aoMap,
     dispose: () => {
       map.dispose();
       bumpMap.dispose();
+      normalMap.dispose();
+      aoMap.dispose();
     },
   };
 }

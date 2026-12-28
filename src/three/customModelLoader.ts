@@ -4,6 +4,7 @@ import { OBJLoader } from 'three/addons/loaders/OBJLoader.js';
 import { FBXLoader } from 'three/addons/loaders/FBXLoader.js';
 import { STLLoader } from 'three/addons/loaders/STLLoader.js';
 import type { CustomModelFormat, ItemMaterialOverride } from '../types/scene';
+import { PBR_MATERIAL_PRESETS, getObjectPbrTextureSet } from './pbrMaterials';
 
 export const MAX_CUSTOM_MODEL_BYTES = 25 * 1024 * 1024; // 25 MB
 export const SUPPORTED_MODEL_FORMATS: CustomModelFormat[] = ['glb', 'gltf', 'obj', 'fbx', 'stl'];
@@ -177,106 +178,217 @@ export async function parseCustomModelBuffer(
   };
 }
 
+export interface MaterialApplyOptions {
+  anisotropy?: number;
+  highRes?: boolean;
+  isSoftwareGl?: boolean;
+}
+
+function upgradeToPhysicalMaterial(src: THREE.MeshStandardMaterial): THREE.MeshPhysicalMaterial {
+  if (src instanceof THREE.MeshPhysicalMaterial) {
+    return src.clone();
+  }
+  const phys = new THREE.MeshPhysicalMaterial({
+    name: src.name,
+    color: src.color.clone(),
+    map: src.map,
+    normalMap: src.normalMap,
+    normalScale: src.normalScale.clone(),
+    roughnessMap: src.roughnessMap,
+    metalnessMap: src.metalnessMap,
+    aoMap: src.aoMap,
+    aoMapIntensity: src.aoMapIntensity,
+    bumpMap: src.bumpMap,
+    bumpScale: src.bumpScale,
+    emissive: src.emissive.clone(),
+    emissiveMap: src.emissiveMap,
+    emissiveIntensity: src.emissiveIntensity,
+    roughness: src.roughness,
+    metalness: src.metalness,
+    transparent: src.transparent,
+    opacity: src.opacity,
+    side: src.side,
+    depthWrite: src.depthWrite,
+    alphaTest: src.alphaTest,
+    envMapIntensity: src.envMapIntensity,
+    vertexColors: src.vertexColors,
+  });
+  phys.userData = { ...src.userData };
+  return phys;
+}
+
+function cloneTextureWithScale(
+  tex: THREE.CanvasTexture,
+  scaleX: number,
+  scaleY: number,
+  anisotropy?: number
+): THREE.CanvasTexture {
+  const c = tex.clone();
+  c.wrapS = THREE.RepeatWrapping;
+  c.wrapT = THREE.RepeatWrapping;
+  c.repeat.set(scaleX, scaleY);
+  c.colorSpace = tex.colorSpace;
+  c.channel = tex.channel;
+  if (anisotropy !== undefined) c.anisotropy = Math.max(1, anisotropy);
+  c.needsUpdate = true;
+  return c;
+}
+
 /**
- * Safely clones and updates materials on a single furniture/model group instance
- * so customizing one object NEVER mutates another object sharing the same material.
+ * Safely clones and upgrades materials on a single furniture/model group instance
+ * to MeshPhysicalMaterial with real procedural PBR textures so customizing one
+ * object NEVER mutates another object sharing the same material.
  */
 export function applyMaterialOverrideToGroup(
   group: THREE.Group,
   primaryHex: string,
   override?: ItemMaterialOverride,
-  forceTintAllMeshes = false
+  forceTintAllMeshes = false,
+  options: MaterialApplyOptions = {}
 ): void {
   const matType = override?.materialType ?? 'default';
-  if (matType === 'default' && !override?.roughness && !override?.metalness && !override?.opacity && !forceTintAllMeshes) {
+  const hasExplicitNumeric =
+    override?.roughness !== undefined ||
+    override?.metalness !== undefined ||
+    override?.opacity !== undefined ||
+    override?.textureScale !== undefined ||
+    override?.normalScale !== undefined ||
+    override?.aoStrength !== undefined ||
+    override?.clearcoat !== undefined ||
+    override?.ior !== undefined ||
+    override?.transmission !== undefined ||
+    override?.anisotropy !== undefined ||
+    override?.sheen !== undefined;
+
+  if (matType === 'default' && !hasExplicitNumeric && !forceTintAllMeshes) {
     return;
   }
 
+  const preset = PBR_MATERIAL_PRESETS[matType] ?? PBR_MATERIAL_PRESETS.default;
   const targetColor = new THREE.Color(primaryHex);
-  const presetParams: Partial<THREE.MeshPhysicalMaterialParameters> = {};
-
-  switch (matType) {
-    case 'fabric':
-      presetParams.roughness = 0.92;
-      presetParams.metalness = 0.0;
-      presetParams.sheen = 0.45;
-      presetParams.sheenRoughness = 0.85;
-      presetParams.transparent = false;
-      presetParams.opacity = 1;
-      break;
-    case 'velvet':
-      presetParams.roughness = 0.78;
-      presetParams.metalness = 0.0;
-      presetParams.sheen = 0.9;
-      presetParams.sheenRoughness = 0.48;
-      presetParams.transparent = false;
-      presetParams.opacity = 1;
-      break;
-    case 'leather':
-      presetParams.roughness = 0.42;
-      presetParams.metalness = 0.04;
-      presetParams.clearcoat = 0.22;
-      presetParams.clearcoatRoughness = 0.48;
-      presetParams.transparent = false;
-      presetParams.opacity = 1;
-      break;
-    case 'wood':
-      presetParams.roughness = 0.54;
-      presetParams.metalness = 0.02;
-      presetParams.clearcoat = 0.08;
-      presetParams.transparent = false;
-      presetParams.opacity = 1;
-      break;
-    case 'metal':
-      presetParams.roughness = 0.24;
-      presetParams.metalness = 0.92;
-      presetParams.transparent = false;
-      presetParams.opacity = 1;
-      break;
-    case 'glass':
-      presetParams.roughness = 0.06;
-      presetParams.metalness = 0.05;
-      presetParams.transparent = true;
-      presetParams.opacity = 0.36;
-      presetParams.depthWrite = false;
-      break;
-  }
+  const pbrSet =
+    matType !== 'default' && matType !== 'glass'
+      ? getObjectPbrTextureSet(matType, options.anisotropy ?? 4, options.highRes ?? false)
+      : null;
+  const texScale = Math.max(0.25, Math.min(4, override?.textureScale ?? 1));
+  const useSoftwareGl = options.isSoftwareGl ?? false;
 
   group.traverse((child) => {
     const mesh = child as THREE.Mesh;
     if (!mesh.isMesh || mesh.name === '__contact_shadow') return;
 
+    // Ensure normals exist for accurate PBR shading
+    if (mesh.geometry && !mesh.geometry.attributes.normal) {
+      mesh.geometry.computeVertexNormals();
+    }
+
     const materials = Array.isArray(mesh.material) ? mesh.material : [mesh.material];
     const cloned = materials.map((m) => {
       if (!(m instanceof THREE.MeshStandardMaterial)) return m;
       const shouldRetint = forceTintAllMeshes || m.userData?.__isPrimary !== false;
-      // Only retint fabric/primary surfaces on multi-material procedural models,
-      // leaving dark metal hardware & contact shadows untouched unless explicitly requested.
-      if (!forceTintAllMeshes && m.metalness > 0.72 && matType !== 'metal') {
+      const isMetallicType = matType === 'metal' || matType === 'brushed_metal';
+      // Leave dark metal hardware & structural frames untouched on multi-material procedural models
+      if (!forceTintAllMeshes && m.metalness > 0.72 && !isMetallicType && matType !== 'glass') {
         return m;
       }
-      const next = m.clone();
+
+      const next = upgradeToPhysicalMaterial(m);
       if (shouldRetint) {
         next.color.copy(targetColor);
       }
-      if (presetParams.roughness !== undefined) next.roughness = presetParams.roughness;
-      if (presetParams.metalness !== undefined) next.metalness = presetParams.metalness;
-      if (presetParams.transparent !== undefined) next.transparent = presetParams.transparent;
-      if (presetParams.opacity !== undefined) next.opacity = presetParams.opacity;
-      if (presetParams.depthWrite !== undefined) next.depthWrite = presetParams.depthWrite;
-      if (next instanceof THREE.MeshPhysicalMaterial) {
-        if (presetParams.sheen !== undefined) next.sheen = presetParams.sheen;
-        if (presetParams.sheenRoughness !== undefined) next.sheenRoughness = presetParams.sheenRoughness;
-        if (presetParams.clearcoat !== undefined) next.clearcoat = presetParams.clearcoat;
-        if (presetParams.clearcoatRoughness !== undefined) next.clearcoatRoughness = presetParams.clearcoatRoughness;
+
+      if (matType !== 'default') {
+        next.roughness = preset.roughness;
+        next.metalness = preset.metalness;
+        next.envMapIntensity = preset.envMapIntensity;
+        next.transparent = preset.transparent ?? false;
+        next.opacity = preset.opacity ?? 1;
+        next.depthWrite = preset.depthWrite ?? true;
+
+        // Reset physical extensions cleanly before applying new preset
+        next.clearcoat = preset.clearcoat ?? 0;
+        next.clearcoatRoughness = preset.clearcoatRoughness ?? 0.25;
+        next.sheen = preset.sheen ?? 0;
+        next.sheenRoughness = preset.sheenRoughness ?? 0.65;
+        if (next.sheen > 0) {
+          next.sheenColor.copy(targetColor).lerp(new THREE.Color('#FFFFFF'), 0.45);
+        }
+        next.ior = preset.ior ?? 1.5;
+        next.anisotropy = preset.anisotropy ?? 0;
+        next.anisotropyRotation = preset.anisotropyRotation ?? 0;
+
+        if (matType === 'glass') {
+          const desiredTransmission = override?.transmission ?? preset.transmission ?? 0.92;
+          if (useSoftwareGl) {
+            next.transmission = 0;
+            next.transparent = true;
+            next.opacity = override?.opacity ?? 0.34;
+            next.depthWrite = false;
+          } else {
+            next.transmission = desiredTransmission;
+            next.transparent = true;
+            next.opacity = override?.opacity ?? 1;
+            next.thickness = preset.thickness ?? 0.09;
+            next.attenuationColor.copy(targetColor);
+            next.attenuationDistance = preset.attenuationDistance ?? 1.4;
+            next.depthWrite = desiredTransmission < 0.15 ? false : true;
+          }
+          next.map = null;
+          next.normalMap = null;
+          next.roughnessMap = null;
+          next.aoMap = null;
+          next.bumpMap = null;
+          next.side = THREE.DoubleSide;
+        } else {
+          next.transmission = 0;
+          if (pbrSet) {
+            const repX = preset.defaultRepeat * texScale;
+            const repY = preset.defaultRepeat * texScale;
+            next.map = cloneTextureWithScale(pbrSet.map, repX, repY, options.anisotropy);
+            next.normalMap = cloneTextureWithScale(pbrSet.normalMap, repX, repY, options.anisotropy);
+            next.roughnessMap = cloneTextureWithScale(pbrSet.roughnessMap, repX, repY, options.anisotropy);
+            next.aoMap = cloneTextureWithScale(pbrSet.aoMap, repX, repY, options.anisotropy);
+            next.bumpMap = null;
+            // When roughnessMap is active, Three.js multiplies roughness * roughnessMap.g;
+            // use ~1.0 when no manual override is given so the map's micro-roughness shines accurately.
+            const nScale = override?.normalScale ?? preset.normalScale;
+            next.normalScale.set(nScale, nScale);
+            next.aoMapIntensity = override?.aoStrength ?? preset.aoIntensity;
+            if (override?.roughness === undefined) {
+              next.roughness = Math.min(1, Math.max(0.2, preset.roughness + 0.38));
+            }
+          }
+        }
       }
+
+      // Explicit per-object numeric overrides (always honoring explicit 0 values!)
       if (override?.roughness !== undefined) next.roughness = override.roughness;
       if (override?.metalness !== undefined) next.metalness = override.metalness;
+      if (override?.clearcoat !== undefined) next.clearcoat = override.clearcoat;
+      if (override?.ior !== undefined) next.ior = override.ior;
+      if (override?.anisotropy !== undefined) next.anisotropy = override.anisotropy;
+      if (override?.sheen !== undefined) {
+        next.sheen = override.sheen;
+        next.sheenColor.copy(targetColor).lerp(new THREE.Color('#FFFFFF'), 0.45);
+      }
+      if (override?.normalScale !== undefined) {
+        next.normalScale.set(override.normalScale, override.normalScale);
+      }
+      if (override?.aoStrength !== undefined) {
+        next.aoMapIntensity = override.aoStrength;
+      }
+      if (override?.transmission !== undefined && !useSoftwareGl) {
+        next.transmission = override.transmission;
+        next.transparent = override.transmission > 0.02 || (override.opacity ?? 1) < 0.99;
+      }
       if (override?.opacity !== undefined) {
         next.opacity = override.opacity;
-        next.transparent = override.opacity < 0.99;
-        next.depthWrite = override.opacity >= 0.99;
+        if (next.transmission <= 0.02) {
+          next.transparent = override.opacity < 0.99;
+          next.depthWrite = override.opacity >= 0.99;
+        }
       }
+
       next.needsUpdate = true;
       return next;
     });

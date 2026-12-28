@@ -11,6 +11,7 @@ export type AppSection =
   | 'plan'
   | 'scan'
   | 'photo'
+  | 'moodboard'
   | 'preferences';
 
 interface TopBarProps {
@@ -23,6 +24,7 @@ const NAV_ITEMS: { id: AppSection; label: string }[] = [
   { id: 'landing', label: 'Home' },
   { id: 'studio', label: 'Studio' },
   { id: 'photo', label: 'Photo to 3D' },
+  { id: 'moodboard', label: 'Moodboard' },
   { id: 'templates', label: 'Templates' },
   { id: 'library', label: 'Library' },
   { id: 'projects', label: 'Projects' },

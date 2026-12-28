@@ -11,9 +11,12 @@ import { AssetLibraryView } from './components/AssetLibraryView';
 import { CustomRoomModal } from './components/CustomRoomModal';
 import { ScanRoomView } from './components/ScanRoomView';
 import { PhotoTo3DView } from './components/PhotoTo3DView';
+import { MoodboardView } from './components/MoodboardView';
 import { PlotPlannerView } from './components/PlotPlannerView';
 import { PreferencesView } from './components/PreferencesView';
 import { StudioView, type InspectorTab } from './components/StudioView';
+import { applyMoodboardToScene } from './lib/moodboard';
+import { syncActiveFloorIntoBuilding } from './lib/building';
 import { ROOM_TEMPLATES, cloneScene } from './lib/templates';
 import {
   alignItemToWall,
@@ -42,6 +45,7 @@ import type {
   CameraViewpoint,
   DesignCommand,
   ItemMaterialOverride,
+  MoodboardDocument,
   ProjectRecord,
   RoomTemplate,
   SceneDocument,
@@ -62,6 +66,7 @@ const SECTION_HASHES: Record<AppSection, string> = {
   plan: '#/plan',
   scan: '#/scan',
   photo: '#/photo',
+  moodboard: '#/moodboard',
   preferences: '#/preferences',
 };
 
@@ -76,6 +81,7 @@ function parseSectionFromLocation(): AppSection {
   if (hash === '#/plan') return 'plan';
   if (hash === '#/scan') return 'scan';
   if (hash === '#/photo') return 'photo';
+  if (hash === '#/moodboard') return 'moodboard';
   if (hash === '#/preferences') return 'preferences';
   if (hash === '#' || hash === '#/') return 'landing';
 
@@ -137,6 +143,7 @@ export default function App() {
   const [selectedItemId, setSelectedItemId] = useState<string | null>(null);
   const [customModalOpen, setCustomModalOpen] = useState(false);
   const [sourcePhotoUrl, setSourcePhotoUrl] = useState<string | null>(null);
+  const [activeMoodboard, setActiveMoodboard] = useState<MoodboardDocument | null>(null);
 
   const [aiMessages, setAiMessages] = useState<AiDesignMessage[]>([]);
   const [aiBusy, setAiBusy] = useState(false);
@@ -168,7 +175,7 @@ export default function App() {
   const currentScene = history.present;
 
   const commitScene = useCallback((next: SceneDocument) => {
-    setHistory((prev) => pushHistory(prev, next));
+    setHistory((prev) => pushHistory(prev, syncActiveFloorIntoBuilding(next)));
   }, []);
 
   const loadSceneIntoStudio = useCallback(
@@ -207,7 +214,7 @@ export default function App() {
 
   const handleApplyCommand = useCallback(
     (cmd: DesignCommand) => {
-      setHistory((prev) => pushHistory(prev, applyCommand(prev.present, cmd)));
+      setHistory((prev) => pushHistory(prev, syncActiveFloorIntoBuilding(applyCommand(prev.present, cmd))));
     },
     []
   );
@@ -230,11 +237,11 @@ export default function App() {
             prev.present.dimensions
           );
         });
-        return pushHistory(prev, {
+        return pushHistory(prev, syncActiveFloorIntoBuilding({
           ...prev.present,
           updatedAt: new Date().toISOString(),
           items: nextItems,
-        });
+        }));
       });
     },
     []
@@ -248,11 +255,11 @@ export default function App() {
             ? { ...item, variantId, color, ...(secondaryColor !== undefined ? { secondaryColor } : {}) }
             : item
         );
-        return pushHistory(prev, {
+        return pushHistory(prev, syncActiveFloorIntoBuilding({
           ...prev.present,
           updatedAt: new Date().toISOString(),
           items: nextItems,
-        });
+        }));
       });
     },
     []
@@ -264,11 +271,11 @@ export default function App() {
         const nextItems = prev.present.items.map((item) =>
           item.id === itemId && !item.locked ? { ...item, materialOverride: override } : item
         );
-        return pushHistory(prev, {
+        return pushHistory(prev, syncActiveFloorIntoBuilding({
           ...prev.present,
           updatedAt: new Date().toISOString(),
           items: nextItems,
-        });
+        }));
       });
     },
     []
@@ -300,11 +307,11 @@ export default function App() {
                   },
                 },
               };
-        return pushHistory(prev, {
+        return pushHistory(prev, syncActiveFloorIntoBuilding({
           ...prev.present,
           updatedAt: new Date().toISOString(),
           surfaces: nextSurfaces,
-        });
+        }));
       });
     },
     []
@@ -313,7 +320,7 @@ export default function App() {
   const handleUpdateFloorSurface = useCallback(
     (patch: { colorTint?: string; roughness?: number }) => {
       setHistory((prev) =>
-        pushHistory(prev, {
+        pushHistory(prev, syncActiveFloorIntoBuilding({
           ...prev.present,
           updatedAt: new Date().toISOString(),
           surfaces: {
@@ -321,7 +328,7 @@ export default function App() {
             ...(patch.colorTint ? { floorColorTint: patch.colorTint } : {}),
             ...(patch.roughness !== undefined ? { floorRoughness: patch.roughness } : {}),
           },
-        })
+        }))
       );
     },
     []
@@ -370,13 +377,13 @@ export default function App() {
     setHistory((prev) => {
       const { scene: next, newId } = duplicateSceneItem(prev.present, itemId);
       if (newId) setSelectedItemId(newId);
-      return pushHistory(prev, next);
+      return pushHistory(prev, syncActiveFloorIntoBuilding(next));
     });
   }, []);
 
   const handleDeleteItem = useCallback((itemId: string) => {
     setSelectedItemId((curr) => (curr === itemId ? null : curr));
-    setHistory((prev) => pushHistory(prev, applyCommand(prev.present, { type: 'remove_item', itemId })));
+    setHistory((prev) => pushHistory(prev, syncActiveFloorIntoBuilding(applyCommand(prev.present, { type: 'remove_item', itemId }))));
   }, []);
 
   const handleUpdateItemProps = useCallback(
@@ -385,13 +392,13 @@ export default function App() {
       patch: Partial<Pick<SceneItem, 'locked' | 'hidden' | 'groupId' | 'customPriceUsd'>>
     ) => {
       setHistory((prev) =>
-        pushHistory(prev, {
+        pushHistory(prev, syncActiveFloorIntoBuilding({
           ...prev.present,
           updatedAt: new Date().toISOString(),
           items: prev.present.items.map((item) =>
             item.id === itemId ? { ...item, ...patch } : item
           ),
-        })
+        }))
       );
     },
     []
@@ -399,7 +406,7 @@ export default function App() {
 
   const handleAlignItem = useCallback((itemId: string, target: AlignmentTarget) => {
     setHistory((prev) =>
-      pushHistory(prev, {
+      pushHistory(prev, syncActiveFloorIntoBuilding({
         ...prev.present,
         updatedAt: new Date().toISOString(),
         items: prev.present.items.map((item) =>
@@ -407,7 +414,7 @@ export default function App() {
             ? alignItemToWall(item, prev.present.dimensions, target)
             : item
         ),
-      })
+      }))
     );
   }, []);
 
@@ -434,11 +441,11 @@ export default function App() {
             return { ...item, hidden: false };
           });
         }
-        return pushHistory(prev, {
+        return pushHistory(prev, syncActiveFloorIntoBuilding({
           ...prev.present,
           updatedAt: new Date().toISOString(),
           items: nextItems,
-        });
+        }));
       });
       if (action === 'group') showToast(`Grouped ${itemIds.length} objects`);
       else if (action === 'ungroup') showToast('Ungrouped selected objects');
@@ -836,6 +843,25 @@ export default function App() {
         />
       )}
 
+      {section === 'moodboard' && (
+        <MoodboardView
+          activeRoomType={currentScene.roomType}
+          activeRoomName={currentScene.name}
+          currentMoodboard={activeMoodboard}
+          onSaveMoodboard={(mb) => {
+            setActiveMoodboard(mb);
+            showToast(`Moodboard "${mb.title}" ready`);
+          }}
+          onApplyToRoom={(mb, placeAssets) => {
+            setActiveMoodboard(mb);
+            const updated = applyMoodboardToScene(currentScene, mb, { placeAssets });
+            commitScene(updated);
+            navigate('studio');
+            showToast(`Applied "${mb.title}" to editable 3D room`);
+          }}
+        />
+      )}
+
       {section === 'scan' && (
         <ScanRoomView
           onGenerateFromMeasurements={(scene) => {
@@ -936,7 +962,16 @@ export default function App() {
           onUpdateWallSurface={handleUpdateWallSurface}
           onUpdateFloorSurface={handleUpdateFloorSurface}
           onImportCustomModel={handleImportCustomModel}
+          onReplaceScene={commitScene}
+          onOpenTwoStoreyDemo={() => {
+            const demo = ROOM_TEMPLATES.find((t) => t.id === 'two_storey_residence');
+            if (demo) {
+              loadSceneIntoStudio(demo.scene, undefined, 'build');
+              showToast('Opened Two-Storey Architectural Residence');
+            }
+          }}
           sourcePhotoUrl={sourcePhotoUrl}
+          activeMoodboard={activeMoodboard}
         />
       )}
 

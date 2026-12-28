@@ -5,17 +5,32 @@ import { TransformControls } from 'three/addons/controls/TransformControls.js';
 import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js';
 import { RectAreaLightUniformsLib } from 'three/addons/lights/RectAreaLightUniformsLib.js';
 import {
+  BuildingViewMode,
   CameraPresetId,
   CameraViewMode,
+  RenderOutputResolution,
   RenderQuality,
   RenderSettings,
   SceneDocument,
   SceneItem,
+  StaircaseConfig,
   TransformMode,
   WallOpening,
   WallSide,
   WallSurfaceType,
 } from '../types/scene';
+import { LIGHTING_PRESETS } from '../lib/catalog';
+import {
+  getBuildingSlabThickness,
+  getFloorElevations,
+  getStaircaseLocalLayout,
+  getStaircaseSlabOpening,
+  getWalkableSurfaceAt,
+  isMultiFloor,
+  localToWorldXZ,
+  syncActiveFloorIntoBuilding,
+  type FloorOpeningCutout,
+} from '../lib/building';
 import { clampItemToRoom, snapValue } from '../lib/sceneLogic';
 import { loadCustomModelBinary } from '../lib/modelStore';
 import {
@@ -26,10 +41,25 @@ import {
   createWallTextureSet,
 } from './textures';
 import { buildFurnitureGroup, disposeGroup } from './furniture';
+import { buildStaircaseGroup, buildStairwellGuardrails } from './staircase';
 import { applyMaterialOverrideToGroup, parseCustomModelBuffer } from './customModelLoader';
 
+export interface RenderCapabilities {
+  isSoftwareGl: boolean;
+  maxTextureSize: number;
+  supports4k: boolean;
+  supportsTransmission: boolean;
+}
+
 export interface RoomViewportHandle {
-  renderSnapshot: (quality: RenderQuality) => string | null;
+  renderSnapshot: (quality: RenderQuality, resolution?: RenderOutputResolution) => string | null;
+  capturePresetSnapshot: (
+    preset: CameraPresetId,
+    quality: RenderQuality,
+    resolution?: RenderOutputResolution
+  ) => string | null;
+  captureBuildingSnapshot: (mode: 'building' | 'exploded', quality: RenderQuality) => string | null;
+  getRenderCapabilities: () => RenderCapabilities;
   resetCamera: () => void;
   setCameraPreset: (preset: CameraPresetId) => void;
   getCameraState: () => { position: { x: number; y: number; z: number }; target: { x: number; y: number; z: number } } | null;
@@ -39,8 +69,12 @@ export interface RoomViewportHandle {
 interface RoomViewportProps {
   sceneDoc: SceneDocument;
   selectedItemId: string | null;
+  selectedStairId?: string | null;
+  previewStaircase?: StaircaseConfig | null;
   transformMode: TransformMode;
   viewMode: CameraViewMode;
+  buildingViewMode?: BuildingViewMode;
+  explodeGap?: number;
   showGrid: boolean;
   snapToGrid?: boolean;
   allowYAxis?: boolean;
@@ -48,6 +82,8 @@ interface RoomViewportProps {
   collidingIds?: string[];
   darkTheme: boolean;
   onSelectItem: (itemId: string | null) => void;
+  onSelectStair?: (stairId: string) => void;
+  onWalkLocationChange?: (label: string | null) => void;
   onUpdateItemTransform: (
     itemId: string,
     patch: { x: number; y: number; z: number; rotationY: number; scale: number }
@@ -76,13 +112,39 @@ function detectSoftwareGl(): boolean {
   }
 }
 
+/** Approximate blackbody RGB color for artificial lighting temperature (2000K–6500K). */
+function kelvinToColor(kelvin: number): THREE.Color {
+  const temp = Math.min(6500, Math.max(2000, kelvin)) / 100;
+  let r: number;
+  let g: number;
+  let b: number;
+  if (temp <= 66) {
+    r = 255;
+    g = 99.4708025861 * Math.log(temp) - 161.1195681661;
+    b = temp <= 19 ? 0 : 138.5177312231 * Math.log(temp - 10) - 305.0447927307;
+  } else {
+    r = 329.698727446 * Math.pow(temp - 60, -0.1332047592);
+    g = 288.1221695283 * Math.pow(temp - 60, -0.0755148492);
+    b = 255;
+  }
+  return new THREE.Color(
+    Math.min(1, Math.max(0, r / 255)),
+    Math.min(1, Math.max(0, g / 255)),
+    Math.min(1, Math.max(0, b / 255))
+  );
+}
+
 export const RoomViewport = forwardRef<RoomViewportHandle, RoomViewportProps>(
   function RoomViewport(
     {
       sceneDoc,
       selectedItemId,
+      selectedStairId = null,
+      previewStaircase = null,
       transformMode,
       viewMode,
+      buildingViewMode = 'floor',
+      explodeGap = 2.6,
       showGrid,
       snapToGrid = false,
       allowYAxis = false,
@@ -90,6 +152,8 @@ export const RoomViewport = forwardRef<RoomViewportHandle, RoomViewportProps>(
       collidingIds = [],
       darkTheme,
       onSelectItem,
+      onSelectStair,
+      onWalkLocationChange,
       onUpdateItemTransform,
     },
     ref
@@ -98,21 +162,40 @@ export const RoomViewport = forwardRef<RoomViewportHandle, RoomViewportProps>(
     const [contextLost, setContextLost] = useState(false);
 
     const onSelectRef = useRef(onSelectItem);
+    const onSelectStairRef = useRef(onSelectStair);
+    const onWalkLocRef = useRef(onWalkLocationChange);
     const onTransformRef = useRef(onUpdateItemTransform);
     const sceneDocRef = useRef(sceneDoc);
     const viewModeRef = useRef(viewMode);
+    const buildingModeRef = useRef<BuildingViewMode>(buildingViewMode);
+    const explodeGapRef = useRef<number>(explodeGap);
     const selectedIdRef = useRef(selectedItemId);
+    const selectedStairRef = useRef<string | null>(selectedStairId);
+    const previewStairRef = useRef<StaircaseConfig | null>(previewStaircase);
     const darkRef = useRef(darkTheme);
     const snapRef = useRef(snapToGrid);
     const collidingRef = useRef<string[]>(collidingIds);
     const renderSettingsRef = useRef<RenderSettings | undefined>(renderSettings);
     const allowYRef = useRef(allowYAxis);
+    const walkerFootYRef = useRef<number>(0);
+    const lastWalkLabelRef = useRef<string>('');
+    const explodedAnimRef = useRef<number>(buildingViewMode === 'exploded' ? 1 : 0);
+    const explodedTargetRef = useRef<number>(buildingViewMode === 'exploded' ? 1 : 0);
+    const animFloorEntriesRef = useRef<Array<{ grp: THREE.Group; baseY: number; idx: number }>>([]);
+    const animStairEntriesRef = useRef<Array<{ grp: THREE.Group; baseY: number; fromIdx: number }>>([]);
 
     onSelectRef.current = onSelectItem;
+    onSelectStairRef.current = onSelectStair;
+    onWalkLocRef.current = onWalkLocationChange;
     onTransformRef.current = onUpdateItemTransform;
     sceneDocRef.current = sceneDoc;
     viewModeRef.current = viewMode;
+    buildingModeRef.current = buildingViewMode;
+    explodeGapRef.current = explodeGap;
+    explodedTargetRef.current = buildingViewMode === 'exploded' ? 1 : 0;
     selectedIdRef.current = selectedItemId;
+    selectedStairRef.current = selectedStairId;
+    previewStairRef.current = previewStaircase;
     darkRef.current = darkTheme;
     snapRef.current = snapToGrid;
     collidingRef.current = collidingIds;
@@ -127,11 +210,15 @@ export const RoomViewport = forwardRef<RoomViewportHandle, RoomViewportProps>(
       gizmo: TransformControls;
       roomGroup: THREE.Group;
       itemsGroup: THREE.Group;
+      stairsGroup: THREE.Group;
+      buildingGroup: THREE.Group;
       gridHelper: THREE.GridHelper;
       hemiLight: THREE.HemisphereLight;
       keyLight: THREE.DirectionalLight;
       fillLight: THREE.DirectionalLight;
       warmPool: THREE.PointLight;
+      ceilingLight: THREE.PointLight;
+      spotLight: THREE.SpotLight;
       windowSoftbox?: THREE.RectAreaLight;
       selectionRing: THREE.Mesh;
       itemMap: Map<string, THREE.Group>;
@@ -142,37 +229,151 @@ export const RoomViewport = forwardRef<RoomViewportHandle, RoomViewportProps>(
       plasterBumpTex: THREE.CanvasTexture;
       floorDispose?: () => void;
       wallDisposes: Array<() => void>;
+      buildingDisposes: Array<() => void>;
       ceilingTex?: THREE.CanvasTexture;
       isSoftwareGl: boolean;
       requestRender: () => void;
       startCameraTransition: (pos: THREE.Vector3, target: THREE.Vector3) => void;
     } | null>(null);
 
-    // Helper: compute lighting values from doc + quality settings
+    // Helper: compute physically grounded lighting rig from doc + quality settings
     const applyLighting = (doc: SceneDocument) => {
       const eng = engineRef.current;
       if (!eng) return;
       const rs = renderSettingsRef.current;
+      const presetInfo =
+        LIGHTING_PRESETS.find((p) => p.id === doc.lighting.preset) ?? LIGHTING_PRESETS[0];
       const { brightness, exposure, warmth } = doc.lighting;
-      const warmColor = new THREE.Color('#FFD9A8').lerp(new THREE.Color('#FFF6E8'), 1 - warmth * 0.72);
-      const skyFill = new THREE.Color('#C8D6E8').lerp(new THREE.Color('#E3D7C5'), warmth * 0.52);
-      eng.keyLight.color.copy(warmColor);
-      eng.keyLight.intensity = 1.2 * brightness;
-      eng.hemiLight.color.copy(skyFill);
-      eng.hemiLight.groundColor.set('#6E5C47');
-      eng.hemiLight.intensity = (0.44 + (rs?.aoStrength ?? 0.5) * 0.14) * brightness;
-      eng.fillLight.intensity = 0.28 * brightness;
-      eng.warmPool.intensity = (0.3 + warmth * 0.85) * brightness;
-      eng.warmPool.color.set(warmth > 0.6 ? '#FFD192' : '#FFEED4');
-      if (eng.windowSoftbox) {
-        eng.windowSoftbox.intensity = (rs?.lightingQuality === 'enhanced' ? 2.4 : 1.4) * brightness;
-        eng.windowSoftbox.color.copy(skyFill);
-      }
-      eng.scene.environmentIntensity = rs?.reflectionIntensity ?? 0.42;
-      eng.renderer.toneMappingExposure = Math.min(1.26, exposure * 0.9);
 
-      if (!eng.isSoftwareGl && rs) {
-        const nextRes = rs.shadowResolution;
+      const sunAzimuthDeg = doc.lighting.sunAzimuth ?? presetInfo.sunAzimuth;
+      const sunElevationDeg = doc.lighting.sunElevation ?? presetInfo.sunElevation;
+      const sunIntensity = doc.lighting.sunIntensity ?? presetInfo.sunIntensity;
+      const ambientIntensity = doc.lighting.ambientIntensity ?? presetInfo.ambientIntensity;
+      const ceilingInt = doc.lighting.ceilingLightIntensity ?? presetInfo.ceilingLightIntensity;
+      const pendantInt = doc.lighting.pendantLightIntensity ?? presetInfo.pendantLightIntensity;
+      const spotInt = doc.lighting.spotLightIntensity ?? presetInfo.spotLightIntensity;
+      const colorTempK = doc.lighting.artificialColorTemp ?? presetInfo.artificialColorTemp;
+      const isNight = doc.lighting.preset === 'night_time' || doc.lighting.preset === 'evening_warm';
+      const isHighQuality =
+        (doc.lighting.qualityMode ?? (rs?.quality === 'draft' ? 'preview' : 'high')) === 'high';
+
+      // Move directional sunlight smoothly from azimuth & elevation
+      const azRad = THREE.MathUtils.degToRad(sunAzimuthDeg);
+      const elRad = THREE.MathUtils.degToRad(Math.max(6, Math.min(85, sunElevationDeg)));
+      const orbitDist = 13;
+      const sx = orbitDist * Math.cos(elRad) * Math.sin(azRad);
+      const sy = orbitDist * Math.sin(elRad);
+      const sz = orbitDist * Math.cos(elRad) * Math.cos(azRad);
+      eng.keyLight.position.set(sx, sy, sz);
+
+      const baseSun = new THREE.Color(presetInfo.sunColor);
+      const warmTint = new THREE.Color('#FFD29D').lerp(new THREE.Color('#FFFFFF'), 1 - warmth * 0.45);
+      // White balance offset: -1 (cool crisp daylight) to +1 (warm tungsten editorial)
+      const wb = Math.max(-1, Math.min(1, doc.lighting.whiteBalance ?? 0));
+      const wbColor =
+        wb >= 0
+          ? new THREE.Color('#FFFFFF').lerp(new THREE.Color('#FFDBB0'), wb * 0.42)
+          : new THREE.Color('#FFFFFF').lerp(new THREE.Color('#C9DCFA'), -wb * 0.42);
+      eng.keyLight.color.copy(baseSun).lerp(warmTint, 0.25).multiply(wbColor);
+      eng.keyLight.intensity = Math.max(0.05, sunIntensity * brightness);
+      eng.keyLight.shadow.radius = doc.lighting.shadowSoftness ?? (isHighQuality ? 3.2 : 1.6);
+
+      // Ambient hemisphere fill + indirect room surface bounce tint
+      const skyTint = new THREE.Color(presetInfo.skyColor).multiply(wbColor);
+      const groundTint = new THREE.Color(presetInfo.groundColor);
+      if (doc.surfaces.floorColorTint && /^#[0-9a-fA-F]{6}$/.test(doc.surfaces.floorColorTint)) {
+        groundTint.lerp(new THREE.Color(doc.surfaces.floorColorTint), 0.22);
+      }
+      if (doc.surfaces.wallColor && /^#[0-9a-fA-F]{6}$/.test(doc.surfaces.wallColor)) {
+        skyTint.lerp(new THREE.Color(doc.surfaces.wallColor), 0.14);
+      }
+      eng.hemiLight.color.copy(skyTint);
+      eng.hemiLight.groundColor.copy(groundTint);
+      eng.hemiLight.intensity =
+        (ambientIntensity + (rs?.aoStrength ?? 0.5) * 0.12) * brightness;
+
+      eng.fillLight.color.copy(skyTint);
+      eng.fillLight.intensity = (isNight ? 0.16 : 0.38) * brightness;
+
+      // Artificial fixture tint from Kelvin color temperature + optional user color override
+      const fixtureColor = kelvinToColor(colorTempK).multiply(wbColor);
+      if (doc.lighting.artificialColor && /^#[0-9a-fA-F]{6}$/.test(doc.lighting.artificialColor)) {
+        fixtureColor.lerp(new THREE.Color(doc.lighting.artificialColor), 0.72);
+      }
+
+      const ceilingY = Math.max(2.3, doc.dimensions.height - 0.16);
+      eng.ceilingLight.position.set(0, ceilingY, -doc.dimensions.length * 0.08);
+      eng.ceilingLight.color.copy(fixtureColor);
+      eng.ceilingLight.intensity = ceilingInt * 1.65 * brightness;
+
+      // Pendant light (reuses warmPool)
+      eng.warmPool.position.set(0, Math.max(1.85, doc.dimensions.height - 0.72), 0.1);
+      eng.warmPool.color.copy(fixtureColor);
+      eng.warmPool.intensity = pendantInt * 1.55 * brightness;
+
+      // Architectural directional spotlight centered over seating/focal zone
+      eng.spotLight.position.set(doc.dimensions.width * 0.18, ceilingY, -doc.dimensions.length * 0.18);
+      eng.spotLight.target.position.set(0, 0.35, 0);
+      eng.spotLight.color.copy(fixtureColor);
+      eng.spotLight.intensity = spotInt * 2.4 * brightness;
+      eng.spotLight.castShadow = !eng.isSoftwareGl && isHighQuality && spotInt > 0.25;
+
+      // Align window softbox RectAreaLight with the primary room window opening
+      if (eng.windowSoftbox) {
+        const primaryWin = doc.openings.find((o) => o.type === 'window' && (o.wall === 'west' || o.wall === 'north')) ??
+          doc.openings.find((o) => o.type === 'window');
+        const { width, length, height } = doc.dimensions;
+        if (primaryWin) {
+          eng.windowSoftbox.width = Math.max(1.2, Math.min(4.8, primaryWin.width));
+          eng.windowSoftbox.height = Math.max(1.0, Math.min(3.2, primaryWin.height));
+          const wy = primaryWin.sillHeight + primaryWin.height / 2;
+          if (primaryWin.wall === 'west') {
+            eng.windowSoftbox.position.set(-width / 2 + 0.14, wy, primaryWin.offset);
+          } else if (primaryWin.wall === 'east') {
+            eng.windowSoftbox.position.set(width / 2 - 0.14, wy, primaryWin.offset);
+          } else if (primaryWin.wall === 'north') {
+            eng.windowSoftbox.position.set(primaryWin.offset, wy, -length / 2 + 0.14);
+          } else {
+            eng.windowSoftbox.position.set(primaryWin.offset, wy, length / 2 - 0.14);
+          }
+          eng.windowSoftbox.lookAt(0, height * 0.36, 0);
+        }
+        eng.windowSoftbox.color.copy(skyTint);
+        eng.windowSoftbox.intensity =
+          (isNight ? 0.3 : rs?.lightingQuality === 'enhanced' || isHighQuality ? 2.85 : 1.5) *
+          Math.max(0.35, brightness);
+      }
+
+      // Reflections (PMREM environment) scale naturally between day & night
+      const envBase = isNight ? 0.22 : 0.48;
+      eng.scene.environmentIntensity = (rs?.reflectionIntensity ?? 0.72) * envBase * (isHighQuality ? 1.18 : 0.9);
+      eng.renderer.toneMappingExposure = Math.min(1.42, Math.max(0.7, exposure * 0.96));
+
+      // Atmospheric background & fog shift cleanly with time of day (expanded for multi-storey views)
+      const isBldgView = buildingModeRef.current !== 'floor' && isMultiFloor(doc);
+      const targetBg = darkRef.current ? presetInfo.backdropDark : presetInfo.backdropLight;
+      eng.scene.background = new THREE.Color(targetBg);
+      eng.scene.fog = new THREE.Fog(targetBg, isBldgView ? 32 : 18, isBldgView ? 78 : 44);
+
+      // Scale directional shadow camera frustum dynamically so multi-storey shadows never clip
+      const shadowSpan = isBldgView
+        ? Math.max(11, Math.max(doc.dimensions.width, doc.dimensions.length) * 1.45)
+        : Math.max(6.5, Math.max(doc.dimensions.width, doc.dimensions.length) * 0.92);
+      if (Math.abs(eng.keyLight.shadow.camera.right - shadowSpan) > 0.2) {
+        eng.keyLight.shadow.camera.left = -shadowSpan;
+        eng.keyLight.shadow.camera.right = shadowSpan;
+        eng.keyLight.shadow.camera.top = shadowSpan;
+        eng.keyLight.shadow.camera.bottom = -shadowSpan;
+        eng.keyLight.shadow.camera.far = isBldgView ? 48 : 30;
+        eng.keyLight.shadow.camera.updateProjectionMatrix();
+      }
+
+      if (!eng.isSoftwareGl) {
+        const nextRes = isHighQuality
+          ? rs?.quality === 'ultra'
+            ? Math.max(2048, rs.shadowResolution ?? 4096)
+            : Math.max(2048, rs?.shadowResolution ?? 2048)
+          : 1024;
         if (eng.keyLight.shadow.mapSize.width !== nextRes) {
           eng.keyLight.shadow.mapSize.width = nextRes;
           eng.keyLight.shadow.mapSize.height = nextRes;
@@ -202,30 +403,36 @@ export const RoomViewport = forwardRef<RoomViewportHandle, RoomViewportProps>(
       const wallThick = 0.14;
       const maxAniso = eng.renderer.capabilities.getMaxAnisotropy();
 
-      // Floor with procedural PBR albedo + bump + roughness maps and user color tint
-      const floorSet = createFloorTextureSet(doc.surfaces.floorMaterial, maxAniso, width, length);
+      // Floor with adaptive high-res procedural PBR albedo + tangent-space normal + AO + roughness maps
+      const highResPbr = !eng.isSoftwareGl && renderSettingsRef.current?.quality !== 'draft';
+      const aoStrength = renderSettingsRef.current?.aoStrength ?? 0.55;
+      const floorSet = createFloorTextureSet(doc.surfaces.floorMaterial, maxAniso, width, length, highResPbr);
       eng.floorDispose = floorSet.dispose;
       const defaultFloorRough =
         doc.surfaces.floorMaterial === 'honed_travertine' ||
         doc.surfaces.floorMaterial === 'terrazzo_stone'
-          ? 0.42
-          : 0.62;
+          ? 0.36
+          : doc.surfaces.floorMaterial === 'microcement'
+            ? 0.68
+            : 0.56;
+      const isStoneFloor =
+        doc.surfaces.floorMaterial === 'honed_travertine' ||
+        doc.surfaces.floorMaterial === 'terrazzo_stone';
       const floorMesh = new THREE.Mesh(
         new THREE.BoxGeometry(width + 0.08, 0.12, length + 0.08),
         new THREE.MeshPhysicalMaterial({
           color: doc.surfaces.floorColorTint || '#FFFFFF',
           map: floorSet.map,
-          bumpMap: floorSet.bumpMap,
-          bumpScale: 0.016,
+          normalMap: floorSet.normalMap,
+          normalScale: new THREE.Vector2(isStoneFloor ? 0.55 : 0.72, isStoneFloor ? 0.55 : 0.72),
+          aoMap: floorSet.aoMap,
+          aoMapIntensity: aoStrength * 0.65,
           roughnessMap: floorSet.roughnessMap,
           roughness: doc.surfaces.floorRoughness ?? defaultFloorRough,
-          metalness: 0.03,
-          clearcoat:
-            doc.surfaces.floorMaterial === 'honed_travertine' ||
-            doc.surfaces.floorMaterial === 'terrazzo_stone'
-              ? 0.18
-              : 0.05,
-          clearcoatRoughness: 0.35,
+          metalness: 0.02,
+          clearcoat: isStoneFloor ? 0.34 : 0.12,
+          clearcoatRoughness: isStoneFloor ? 0.2 : 0.34,
+          envMapIntensity: isStoneFloor ? 1.25 : 0.96,
         })
       );
       floorMesh.position.y = -0.06;
@@ -245,12 +452,12 @@ export const RoomViewport = forwardRef<RoomViewportHandle, RoomViewportProps>(
       plinth.receiveShadow = true;
       eng.roomGroup.add(plinth);
 
-      // Independent per-wall material helper (color, surface texture, roughness)
+      // Independent per-wall material helper (color, surface texture, normal/AO, roughness)
       const wallTexCache = new Map<WallSurfaceType, ReturnType<typeof createWallTextureSet>>();
       const getWallTex = (surface: WallSurfaceType) => {
         let found = wallTexCache.get(surface);
         if (!found) {
-          found = createWallTextureSet(surface, maxAniso);
+          found = createWallTextureSet(surface, maxAniso, highResPbr);
           wallTexCache.set(surface, found);
           eng.wallDisposes.push(found.dispose);
         }
@@ -266,17 +473,21 @@ export const RoomViewport = forwardRef<RoomViewportHandle, RoomViewportProps>(
         const roughness =
           wallCfg?.roughness ??
           doc.surfaces.wallRoughness ??
-          (surfaceType === 'marble' ? 0.28 : surfaceType === 'tiles' ? 0.36 : 0.88);
+          (surfaceType === 'marble' ? 0.22 : surfaceType === 'tiles' ? 0.3 : 0.88);
         const tex = getWallTex(surfaceType);
+        const nStr = surfaceType === 'wood' || surfaceType === 'stone' || surfaceType === 'tiles' ? 0.78 : 0.32;
         return new THREE.MeshPhysicalMaterial({
           color,
           map: surfaceType === 'plaster' ? null : tex.map,
-          bumpMap: tex.bumpMap,
-          bumpScale: surfaceType === 'wood' || surfaceType === 'stone' ? 0.022 : 0.009,
+          normalMap: tex.normalMap,
+          normalScale: new THREE.Vector2(nStr, nStr),
+          aoMap: tex.aoMap,
+          aoMapIntensity: aoStrength * 0.5,
           roughness,
-          metalness: surfaceType === 'marble' ? 0.04 : 0.0,
-          clearcoat: surfaceType === 'marble' ? 0.35 : surfaceType === 'tiles' ? 0.28 : 0,
-          clearcoatRoughness: surfaceType === 'marble' ? 0.2 : 0.32,
+          metalness: surfaceType === 'marble' ? 0.03 : 0.0,
+          clearcoat: surfaceType === 'marble' ? 0.55 : surfaceType === 'tiles' ? 0.42 : 0,
+          clearcoatRoughness: surfaceType === 'marble' ? 0.16 : 0.24,
+          envMapIntensity: surfaceType === 'marble' ? 1.2 : 0.85,
         });
       };
 
@@ -366,14 +577,21 @@ export const RoomViewport = forwardRef<RoomViewportHandle, RoomViewportProps>(
         roughness: 0.34,
         metalness: 0.85,
       });
+      const isNightTime = doc.lighting.preset === 'night_time' || doc.lighting.preset === 'evening_warm';
       const glassMat = new THREE.MeshPhysicalMaterial({
-        color: '#EDF3F7',
-        emissive: '#FFF5E4',
-        emissiveIntensity: 0.45,
-        roughness: 0.08,
-        metalness: 0.05,
+        color: isNightTime ? '#1D2936' : '#EDF4F8',
+        emissive: isNightTime ? '#182436' : '#FFF6E6',
+        emissiveIntensity: isNightTime ? 0.14 : 0.32,
+        roughness: 0.04,
+        metalness: 0.0,
+        ior: 1.52,
+        clearcoat: 1.0,
+        clearcoatRoughness: 0.03,
+        envMapIntensity: isNightTime ? 1.65 : 1.35,
+        transmission: eng.isSoftwareGl ? 0 : 0.82,
+        thickness: 0.04,
         transparent: true,
-        opacity: 0.55,
+        opacity: eng.isSoftwareGl ? (isNightTime ? 0.42 : 0.5) : 0.92,
       });
       const curtainMat = new THREE.MeshStandardMaterial({
         color: '#EFEAE0',
@@ -469,6 +687,498 @@ export const RoomViewport = forwardRef<RoomViewportHandle, RoomViewportProps>(
       eng.keyLight.target.position.set(0, 0, 0);
     };
 
+    // Helper: create a slab mesh with EXACT rotated polygon openings for incoming staircases
+    const buildSlabWithHoles = (
+      width: number,
+      length: number,
+      thickness: number,
+      cutouts: FloorOpeningCutout[],
+      mat: THREE.Material,
+      edgeMat: THREE.Material
+    ): THREE.Mesh => {
+      const hw = width / 2 + 0.14;
+      const hl = length / 2 + 0.14;
+      const shape = new THREE.Shape();
+      shape.moveTo(-hw, -hl);
+      shape.lineTo(hw, -hl);
+      shape.lineTo(hw, hl);
+      shape.lineTo(-hw, hl);
+      shape.closePath();
+
+      for (const c of cutouts) {
+        const clamped = c.corners.map((p) => ({
+          x: Math.max(-hw + 0.16, Math.min(hw - 0.16, p.x)),
+          z: Math.max(-hl + 0.16, Math.min(hl - 0.16, p.z)),
+        }));
+        const xs = clamped.map((p) => p.x);
+        const zs = clamped.map((p) => p.z);
+        if (Math.max(...xs) - Math.min(...xs) > 0.35 && Math.max(...zs) - Math.min(...zs) > 0.35) {
+          const hole = new THREE.Path();
+          hole.moveTo(clamped[0].x, clamped[0].z);
+          for (let i = 1; i < clamped.length; i++) hole.lineTo(clamped[i].x, clamped[i].z);
+          hole.closePath();
+          shape.holes.push(hole);
+        }
+      }
+
+      const geo = new THREE.ExtrudeGeometry(shape, { depth: thickness, bevelEnabled: false });
+      geo.rotateX(Math.PI / 2);
+      const mesh = new THREE.Mesh(geo, [mat, edgeMat]);
+      mesh.receiveShadow = true;
+      mesh.castShadow = true;
+      return mesh;
+    };
+
+    // Helper: rebuild staircases (active floor mode) OR complete connected multi-storey / exploded / walkable building
+    const rebuildBuildingAndStairs = (doc: SceneDocument, overrideMode?: BuildingViewMode) => {
+      const eng = engineRef.current;
+      if (!eng) return;
+
+      while (eng.stairsGroup.children.length > 0) {
+        const ch = eng.stairsGroup.children[0];
+        eng.stairsGroup.remove(ch);
+        disposeGroup(ch);
+      }
+      while (eng.buildingGroup.children.length > 0) {
+        const ch = eng.buildingGroup.children[0];
+        eng.buildingGroup.remove(ch);
+        disposeGroup(ch);
+      }
+      for (const d of eng.buildingDisposes) d();
+      eng.buildingDisposes = [];
+      animFloorEntriesRef.current = [];
+      animStairEntriesRef.current = [];
+
+      const synced = syncActiveFloorIntoBuilding(doc);
+      const hasMulti = isMultiFloor(synced);
+      const stairs = [...(synced.staircases ?? [])];
+      const preview = previewStairRef.current;
+      const isWalkMulti = viewModeRef.current === 'walkthrough' && hasMulti;
+      const mode: BuildingViewMode = isWalkMulti ? 'building' : overrideMode ?? buildingModeRef.current;
+
+      // In FLOOR VIEW (non-walkthrough), show active floor + rising stairs + ghost upper-slab collar + arrival cutout guardrails
+      if (mode === 'floor' || !hasMulti) {
+        eng.roomGroup.visible = true;
+        eng.itemsGroup.visible = true;
+        eng.buildingGroup.visible = false;
+        eng.stairsGroup.visible = true;
+
+        if (hasMulti) {
+          const activeId = synced.activeFloorId ?? synced.floors![0].id;
+          const elevs = getFloorElevations(synced);
+          const activeElev = elevs.find((e) => e.floor.id === activeId);
+          const slabThick = getBuildingSlabThickness(synced);
+
+          const drawList = preview ? [...stairs, preview] : stairs;
+          for (const stair of drawList) {
+            const isPrev = preview?.id === stair.id;
+            if (stair.fromFloorId === activeId) {
+              const sg = buildStaircaseGroup(stair, { preview: isPrev, isSoftwareGl: eng.isSoftwareGl });
+              eng.stairsGroup.add(sg);
+
+              // Show subtle upper-floor slab opening collar so stair connection above reads unmistakably!
+              const topY = activeElev ? activeElev.floorToFloorHeight : stair.totalHeight;
+              const op = getStaircaseSlabOpening(stair);
+              const collarShape = new THREE.Shape();
+              const padOut = 0.55;
+              const xs = op.corners.map((p) => p.x);
+              const zs = op.corners.map((p) => p.z);
+              const cMinX = Math.min(...xs) - padOut;
+              const cMaxX = Math.max(...xs) + padOut;
+              const cMinZ = Math.min(...zs) - padOut;
+              const cMaxZ = Math.max(...zs) + padOut;
+              collarShape.moveTo(cMinX, cMinZ);
+              collarShape.lineTo(cMaxX, cMinZ);
+              collarShape.lineTo(cMaxX, cMaxZ);
+              collarShape.lineTo(cMinX, cMaxZ);
+              collarShape.closePath();
+              const hole = new THREE.Path();
+              hole.moveTo(op.corners[0].x, op.corners[0].z);
+              for (let i = 1; i < 4; i++) hole.lineTo(op.corners[i].x, op.corners[i].z);
+              hole.closePath();
+              collarShape.holes.push(hole);
+              const collarGeo = new THREE.ExtrudeGeometry(collarShape, { depth: slabThick, bevelEnabled: false });
+              collarGeo.rotateX(Math.PI / 2);
+              const collar = new THREE.Mesh(
+                collarGeo,
+                new THREE.MeshStandardMaterial({
+                  color: isPrev ? '#565A42' : '#D6CFC2',
+                  roughness: 0.78,
+                  transparent: true,
+                  opacity: isPrev ? 0.42 : 0.34,
+                })
+              );
+              collar.position.y = topY;
+              eng.stairsGroup.add(collar);
+
+              // Protective stairwell guardrails on the ghost upper slab opening
+              const guard = buildStairwellGuardrails(op, topY, eng.isSoftwareGl);
+              eng.stairsGroup.add(guard);
+
+              if (selectedStairRef.current === stair.id && !isPrev) {
+                const border = new THREE.LineSegments(
+                  new THREE.EdgesGeometry(new THREE.BoxGeometry(op.width + 0.12, 0.04, op.depth + 0.12)),
+                  new THREE.LineBasicMaterial({ color: '#565A42' })
+                );
+                border.position.set(op.x, 0.025, op.z);
+                eng.stairsGroup.add(border);
+              }
+            } else if (stair.toFloorId === activeId) {
+              // Dark recessed stairwell opening + protective guardrails on the arrival floor
+              const op = getStaircaseSlabOpening(stair);
+              const cutout = new THREE.Mesh(
+                new THREE.PlaneGeometry(op.width, op.depth),
+                new THREE.MeshBasicMaterial({
+                  color: '#1C1B19',
+                  transparent: true,
+                  opacity: 0.38,
+                  side: THREE.DoubleSide,
+                  depthWrite: false,
+                })
+              );
+              cutout.rotation.x = -Math.PI / 2;
+              cutout.position.set(op.x, 0.01, op.z);
+              eng.stairsGroup.add(cutout);
+              const frame = new THREE.LineSegments(
+                new THREE.EdgesGeometry(new THREE.BoxGeometry(op.width, 0.04, op.depth)),
+                new THREE.LineBasicMaterial({ color: isPrev ? '#565A42' : '#8A7152' })
+              );
+              frame.position.set(op.x, 0.022, op.z);
+              eng.stairsGroup.add(frame);
+
+              // Real protective stairwell guardrails around the 3 non-exit edges!
+              eng.stairsGroup.add(buildStairwellGuardrails(op, 0, eng.isSoftwareGl));
+            }
+          }
+        }
+        return;
+      }
+
+      // FULL BUILDING, EXPLODED, OR MULTI-STOREY WALKTHROUGH VIEW
+      eng.roomGroup.visible = false;
+      eng.itemsGroup.visible = false;
+      eng.gridHelper.visible = false;
+      eng.selectionRing.visible = false;
+      eng.gizmo.detach();
+      eng.stairsGroup.visible = false;
+      eng.buildingGroup.visible = true;
+
+      const elevations = getFloorElevations(synced);
+      const visibleLevels = elevations.filter((e) => e.floor.visible !== false);
+      const slabThick = getBuildingSlabThickness(synced);
+      const maxAniso = eng.renderer.capabilities.getMaxAnisotropy();
+      const animFactor = isWalkMulti ? 0 : overrideMode === 'exploded' ? 1 : overrideMode === 'building' ? 0 : explodedAnimRef.current;
+      const gap = explodeGapRef.current * animFactor;
+      const yOffsetMap = new Map<string, number>();
+
+      const edgeMat = new THREE.MeshStandardMaterial({
+        color: darkRef.current ? '#2B2924' : '#CBC3B5',
+        roughness: 0.85,
+        metalness: 0.04,
+      });
+      const frameMat = new THREE.MeshStandardMaterial({
+        color: '#2F2D29',
+        roughness: 0.34,
+        metalness: 0.84,
+      });
+      const winGlassMat = new THREE.MeshPhysicalMaterial({
+        color: '#EDF3F7',
+        emissive: '#FFF5E4',
+        emissiveIntensity: 0.34,
+        roughness: 0.08,
+        metalness: 0.05,
+        transparent: true,
+        opacity: 0.56,
+      });
+      const doorWoodMat = new THREE.MeshStandardMaterial({
+        color: '#6A503B',
+        roughness: 0.54,
+        metalness: 0.04,
+      });
+      const balconyGlassMat = new THREE.MeshPhysicalMaterial({
+        color: '#E6F0F4',
+        roughness: 0.04,
+        metalness: 0.0,
+        ior: 1.52,
+        clearcoat: 1.0,
+        envMapIntensity: 1.4,
+        transmission: eng.isSoftwareGl ? 0 : 0.86,
+        thickness: 0.02,
+        transparent: true,
+        opacity: eng.isSoftwareGl ? 0.3 : 0.92,
+        depthWrite: false,
+        side: THREE.DoubleSide,
+      });
+
+      let maxW = 6;
+      let maxL = 6;
+      let topMostY = 0;
+
+      // Grounded architectural site plinth beneath Ground Floor
+      if (visibleLevels.length > 0 && !isWalkMulti) {
+        const gFloor = visibleLevels[0].floor;
+        const plinth = new THREE.Mesh(
+          new THREE.BoxGeometry(gFloor.dimensions.width + 0.9, 0.22, gFloor.dimensions.length + 0.9),
+          new THREE.MeshStandardMaterial({
+            color: darkRef.current ? '#21201C' : '#D4CEC2',
+            roughness: 0.92,
+            metalness: 0.02,
+          })
+        );
+        plinth.position.y = -slabThick - 0.11;
+        plinth.receiveShadow = true;
+        eng.buildingGroup.add(plinth);
+      }
+
+      const allRenderStairs = preview ? [...stairs, preview] : stairs;
+
+      visibleLevels.forEach((entry, vIdx) => {
+        const { floor, baseY } = entry;
+        const { width, length, height } = floor.dimensions;
+        maxW = Math.max(maxW, width);
+        maxL = Math.max(maxL, length);
+        const yOffset = baseY + vIdx * gap;
+        yOffsetMap.set(floor.id, yOffset);
+        topMostY = Math.max(topMostY, yOffset + height);
+
+        const floorGrp = new THREE.Group();
+        floorGrp.position.y = yOffset;
+        floorGrp.userData.floorId = floor.id;
+        animFloorEntriesRef.current.push({ grp: floorGrp, baseY, idx: vIdx });
+
+        // Exact rotated slab opening cutouts for all incoming staircases (including preview!)
+        const incomingCutouts = allRenderStairs
+          .filter((s) => s.toFloorId === floor.id)
+          .map((s) => getStaircaseSlabOpening(s));
+
+        const floorSet = createFloorTextureSet(floor.surfaces.floorMaterial, maxAniso, width, length);
+        floorSet.map.repeat.set(0.38, 0.38);
+        floorSet.bumpMap?.repeat.set(0.38, 0.38);
+        floorSet.roughnessMap?.repeat.set(0.38, 0.38);
+        eng.buildingDisposes.push(floorSet.dispose);
+
+        const slabMat = new THREE.MeshPhysicalMaterial({
+          color: floor.surfaces.floorColorTint || '#FFFFFF',
+          map: floorSet.map,
+          bumpMap: floorSet.bumpMap,
+          bumpScale: 0.012,
+          roughnessMap: floorSet.roughnessMap,
+          roughness: floor.surfaces.floorRoughness ?? 0.56,
+          metalness: 0.03,
+        });
+        const slabMesh = buildSlabWithHoles(width, length, slabThick, incomingCutouts, slabMat, edgeMat);
+        floorGrp.add(slabMesh);
+
+        // Dark architectural shadow-gap rim beneath slab edge
+        const rim = new THREE.Mesh(
+          new THREE.BoxGeometry(width + 0.32, 0.04, length + 0.32),
+          frameMat
+        );
+        rim.position.y = -slabThick - 0.02;
+        if (incomingCutouts.length === 0) floorGrp.add(rim);
+
+        // Protective stairwell guardrails around every punched opening on this floor!
+        for (const cutout of incomingCutouts) {
+          floorGrp.add(buildStairwellGuardrails(cutout, 0, eng.isSoftwareGl));
+        }
+
+        // Walls: full height on all 4 sides in Walk mode; clean architectural dollhouse cutaway otherwise
+        const wt = 0.14;
+        const hw = width / 2;
+        const hl = length / 2;
+        const makeWMat = (side: WallSide) => {
+          const wcfg = floor.surfaces.walls?.[side];
+          const color = wcfg?.color ?? floor.surfaces.wallColor;
+          return new THREE.MeshStandardMaterial({
+            color,
+            roughness: wcfg?.roughness ?? floor.surfaces.wallRoughness ?? 0.86,
+            metalness: 0.02,
+          });
+        };
+
+        const nWall = new THREE.Mesh(new THREE.BoxGeometry(width + wt * 2, height, wt), makeWMat('north'));
+        nWall.position.set(0, height / 2, -hl - wt / 2);
+        nWall.castShadow = true;
+        nWall.receiveShadow = true;
+        floorGrp.add(nWall);
+
+        const wWall = new THREE.Mesh(new THREE.BoxGeometry(wt, height, length + wt), makeWMat('west'));
+        wWall.position.set(-hw - wt / 2, height / 2, 0);
+        wWall.castShadow = true;
+        wWall.receiveShadow = true;
+        floorGrp.add(wWall);
+
+        const eastH = isWalkMulti ? height : mode === 'exploded' ? 0.3 : 0.42;
+        const eWall = new THREE.Mesh(new THREE.BoxGeometry(wt, eastH, length + wt), makeWMat('east'));
+        eWall.position.set(hw + wt / 2, eastH / 2, 0);
+        eWall.receiveShadow = true;
+        floorGrp.add(eWall);
+
+        const southH = isWalkMulti ? height : 0.24;
+        const sParapet = new THREE.Mesh(new THREE.BoxGeometry(width + wt * 2, southH, wt), makeWMat('south'));
+        sParapet.position.set(0, southH / 2, hl + wt / 2);
+        floorGrp.add(sParapet);
+
+        // Crisp upper-floor glass balcony edge strip along south facade in Full Building cutaway
+        if (!isWalkMulti && vIdx > 0 && mode === 'building') {
+          const rail = new THREE.Mesh(new THREE.BoxGeometry(width, 0.72, 0.016), balconyGlassMat);
+          rail.position.set(0, southH + 0.36, hl + wt / 2);
+          const cap = new THREE.Mesh(new THREE.BoxGeometry(width + 0.06, 0.032, 0.048), frameMat);
+          cap.position.set(0, southH + 0.72, hl + wt / 2);
+          floorGrp.add(rail, cap);
+        }
+
+        // Openings (windows & doors)
+        for (const op of floor.openings) {
+          if (op.wall === 'south' && !isWalkMulti) continue;
+          if (op.wall === 'east' && !isWalkMulti) continue;
+          const og = new THREE.Group();
+          const oy = op.sillHeight + op.height / 2;
+          if (op.type === 'window') {
+            og.add(new THREE.Mesh(new THREE.PlaneGeometry(op.width, op.height), winGlassMat));
+            const tb = new THREE.Mesh(new THREE.BoxGeometry(op.width + 0.08, 0.045, 0.08), frameMat);
+            tb.position.y = op.height / 2;
+            const bb = tb.clone();
+            bb.position.y = -op.height / 2;
+            og.add(tb, bb);
+          } else {
+            og.add(new THREE.Mesh(new THREE.BoxGeometry(op.width, op.height, 0.06), doorWoodMat));
+          }
+          if (op.wall === 'west') {
+            og.position.set(-hw + 0.015, oy, op.offset);
+            og.rotation.y = Math.PI / 2;
+          } else if (op.wall === 'north') {
+            og.position.set(op.offset, oy, -hl + 0.015);
+          } else if (op.wall === 'east') {
+            og.position.set(hw - 0.015, oy, op.offset);
+            og.rotation.y = -Math.PI / 2;
+          } else {
+            og.position.set(op.offset, oy, hl - 0.015);
+            og.rotation.y = Math.PI;
+          }
+          floorGrp.add(og);
+        }
+
+        // Furniture inside this floor
+        for (const item of floor.items) {
+          if (item.hidden) continue;
+          if (item.ceilingMounted && !isWalkMulti) continue;
+          if (item.customModel) {
+            const cached = eng.customModelCache.get(item.customModel.id);
+            if (cached) {
+              const g = cached.clone(true);
+              g.position.set(item.position.x, item.position.y, item.position.z);
+              g.rotation.set(0, item.rotationY, 0);
+              g.scale.setScalar(item.scale);
+              floorGrp.add(g);
+            }
+          } else {
+            const g = buildFurnitureGroup(item, eng.contactShadowTex);
+            g.position.set(item.position.x, item.position.y, item.position.z);
+            g.rotation.set(0, item.rotationY, 0);
+            g.scale.setScalar(item.scale);
+            floorGrp.add(g);
+          }
+        }
+
+        // Subtle ceiling cover on top level in Walk mode only
+        if (isWalkMulti && vIdx === visibleLevels.length - 1) {
+          const ceil = new THREE.Mesh(
+            new THREE.PlaneGeometry(width + 0.1, length + 0.1),
+            new THREE.MeshStandardMaterial({ color: floor.surfaces.ceilingColor, roughness: 0.92, side: THREE.DoubleSide })
+          );
+          ceil.rotation.x = Math.PI / 2;
+          ceil.position.y = height;
+          floorGrp.add(ceil);
+        }
+
+        // Highlight active floor gently in exploded mode
+        if (animFactor > 0.15 && floor.id === synced.activeFloorId) {
+          const ring = new THREE.LineSegments(
+            new THREE.EdgesGeometry(new THREE.BoxGeometry(width + 0.36, 0.06, length + 0.36)),
+            new THREE.LineBasicMaterial({ color: '#8A7152' })
+          );
+          ring.position.y = 0.02;
+          floorGrp.add(ring);
+        }
+
+        eng.buildingGroup.add(floorGrp);
+      });
+
+      // Roof fascia cornice rim on top floor in Building cutaway mode
+      if (visibleLevels.length > 0 && mode === 'building' && !isWalkMulti) {
+        const topEntry = visibleLevels[visibleLevels.length - 1];
+        const topY = (yOffsetMap.get(topEntry.floor.id) ?? 0) + topEntry.floor.dimensions.height;
+        const rw = topEntry.floor.dimensions.width + 0.42;
+        const rl = topEntry.floor.dimensions.length + 0.42;
+        const capMat = new THREE.MeshStandardMaterial({
+          color: darkRef.current ? '#26241F' : '#DCD5C8',
+          roughness: 0.72,
+          metalness: 0.08,
+        });
+        const rimT = 0.22;
+        const rimH = 0.16;
+        const nRim = new THREE.Mesh(new THREE.BoxGeometry(rw, rimH, rimT), capMat);
+        nRim.position.set(0, topY + rimH / 2, -rl / 2 + rimT / 2);
+        const wRim = new THREE.Mesh(new THREE.BoxGeometry(rimT, rimH, rl), capMat);
+        wRim.position.set(-rw / 2 + rimT / 2, topY + rimH / 2, 0);
+        eng.buildingGroup.add(nRim, wRim);
+      }
+
+      // Vertical corner alignment guides in Exploded mode
+      if (animFactor > 0.08 && visibleLevels.length > 1) {
+        const guideMat = new THREE.LineBasicMaterial({
+          color: '#8A7152',
+          transparent: true,
+          opacity: 0.38 * animFactor,
+        });
+        const hw = maxW / 2 + 0.14;
+        const hl = maxL / 2 + 0.14;
+        for (const [gx, gz] of [
+          [-hw, -hl],
+          [hw, -hl],
+          [-hw, hl],
+          [hw, hl],
+        ]) {
+          const pts = [new THREE.Vector3(gx, 0, gz), new THREE.Vector3(gx, topMostY, gz)];
+          eng.buildingGroup.add(new THREE.Line(new THREE.BufferGeometry().setFromPoints(pts), guideMat));
+        }
+      }
+
+      // Connecting staircases aligned flush with floor elevations
+      for (const stair of allRenderStairs) {
+        const fromY = yOffsetMap.get(stair.fromFloorId);
+        if (fromY === undefined) continue;
+        const toY = yOffsetMap.get(stair.toFloorId);
+        const isPrev = preview?.id === stair.id;
+        const sg = buildStaircaseGroup(stair, { preview: isPrev, isSoftwareGl: eng.isSoftwareGl });
+        sg.position.y = fromY;
+        const trueFrom = elevations.find((e) => e.floor.id === stair.fromFloorId)?.baseY ?? fromY;
+        const trueTo = elevations.find((e) => e.floor.id === stair.toFloorId)?.baseY ?? fromY + stair.totalHeight;
+        if (toY !== undefined && trueTo > trueFrom) {
+          sg.scale.y = (trueTo - trueFrom) / Math.max(0.5, stair.totalHeight);
+        }
+        eng.buildingGroup.add(sg);
+        const fromVIdx = visibleLevels.findIndex((e) => e.floor.id === stair.fromFloorId);
+        if (fromVIdx >= 0) {
+          animStairEntriesRef.current.push({ grp: sg, baseY: trueFrom, fromIdx: fromVIdx });
+        }
+
+        if (animFactor > 0.08 && toY !== undefined && toY > fromY) {
+          const lineMat = new THREE.LineBasicMaterial({
+            color: '#565A42',
+            transparent: true,
+            opacity: 0.45 * animFactor,
+          });
+          const pts = [
+            new THREE.Vector3(stair.position.x, fromY + (trueTo - trueFrom), stair.position.z),
+            new THREE.Vector3(stair.position.x, toY, stair.position.z),
+          ];
+          eng.buildingGroup.add(new THREE.Line(new THREE.BufferGeometry().setFromPoints(pts), lineMat));
+        }
+      }
+    };
+
     // Helper: sync furniture meshes against SceneDocument.items
     const syncFurniture = (items: SceneItem[]) => {
       const eng = engineRef.current;
@@ -486,11 +1196,16 @@ export const RoomViewport = forwardRef<RoomViewportHandle, RoomViewportProps>(
         }
       }
 
+      const maxAniso = eng.renderer.capabilities.getMaxAnisotropy();
+      const highResPbr = !eng.isSoftwareGl && renderSettingsRef.current?.quality !== 'draft';
+      const matOpts = { anisotropy: maxAniso, highRes: highResPbr, isSoftwareGl: eng.isSoftwareGl };
+
       for (const item of items) {
-        const ovSig = item.materialOverride
-          ? `${item.materialOverride.materialType ?? ''}:${item.materialOverride.roughness ?? ''}:${item.materialOverride.metalness ?? ''}:${item.materialOverride.opacity ?? ''}`
+        const ov = item.materialOverride;
+        const ovSig = ov
+          ? `${ov.materialType ?? ''}:${ov.roughness ?? ''}:${ov.metalness ?? ''}:${ov.opacity ?? ''}:${ov.textureScale ?? ''}:${ov.normalScale ?? ''}:${ov.aoStrength ?? ''}:${ov.clearcoat ?? ''}:${ov.ior ?? ''}:${ov.transmission ?? ''}:${ov.anisotropy ?? ''}:${ov.sheen ?? ''}`
           : '';
-        const sig = `${item.customModel?.id ?? item.modelId}|${item.color}|${item.secondaryColor ?? ''}|${ovSig}`;
+        const sig = `${item.customModel?.id ?? item.modelId}|${item.color}|${item.secondaryColor ?? ''}|${ovSig}|${highResPbr ? 'hi' : 'lo'}`;
         let grp = eng.itemMap.get(item.id);
         if (!grp || eng.itemSignatureMap.get(item.id) !== sig) {
           if (grp) {
@@ -505,13 +1220,21 @@ export const RoomViewport = forwardRef<RoomViewportHandle, RoomViewportProps>(
               grp = cachedProto.clone(true);
               grp.userData.itemId = item.id;
               const hasOverride =
-                Boolean(item.materialOverride?.materialType && item.materialOverride.materialType !== 'default') ||
-                item.materialOverride?.roughness !== undefined ||
-                item.materialOverride?.metalness !== undefined ||
-                item.materialOverride?.opacity !== undefined ||
+                Boolean(ov?.materialType && ov.materialType !== 'default') ||
+                ov?.roughness !== undefined ||
+                ov?.metalness !== undefined ||
+                ov?.opacity !== undefined ||
+                ov?.textureScale !== undefined ||
+                ov?.normalScale !== undefined ||
+                ov?.aoStrength !== undefined ||
+                ov?.clearcoat !== undefined ||
+                ov?.ior !== undefined ||
+                ov?.transmission !== undefined ||
+                ov?.anisotropy !== undefined ||
+                ov?.sheen !== undefined ||
                 item.color !== item.originalColor;
               if (hasOverride) {
-                applyMaterialOverrideToGroup(grp, item.color, item.materialOverride, true);
+                applyMaterialOverrideToGroup(grp, item.color, ov, true, matOpts);
               }
             } else {
               // Lightweight placeholder while loading binary from IndexedDB
@@ -552,8 +1275,8 @@ export const RoomViewport = forwardRef<RoomViewportHandle, RoomViewportProps>(
             }
           } else {
             grp = buildFurnitureGroup(item, eng.contactShadowTex);
-            if (item.materialOverride) {
-              applyMaterialOverrideToGroup(grp, item.color, item.materialOverride, false);
+            if (ov) {
+              applyMaterialOverrideToGroup(grp, item.color, ov, false, matOpts);
             }
           }
 
@@ -601,10 +1324,31 @@ export const RoomViewport = forwardRef<RoomViewportHandle, RoomViewportProps>(
     };
 
     useImperativeHandle(ref, () => ({
-      renderSnapshot(quality: RenderQuality): string | null {
+      getRenderCapabilities(): RenderCapabilities {
+        const eng = engineRef.current;
+        if (!eng) {
+          return {
+            isSoftwareGl: true,
+            maxTextureSize: 2048,
+            supports4k: false,
+            supportsTransmission: false,
+          };
+        }
+        const maxTex = eng.renderer.capabilities.maxTextureSize ?? 2048;
+        return {
+          isSoftwareGl: eng.isSoftwareGl,
+          maxTextureSize: maxTex,
+          supports4k: !eng.isSoftwareGl && maxTex >= 4096,
+          supportsTransmission: !eng.isSoftwareGl,
+        };
+      },
+      renderSnapshot(quality: RenderQuality, resolution: RenderOutputResolution = 'viewport'): string | null {
         const eng = engineRef.current;
         if (!eng) return null;
         const prevPR = eng.renderer.getPixelRatio();
+        const prevSize = new THREE.Vector2();
+        eng.renderer.getSize(prevSize);
+        const prevAspect = eng.camera.aspect;
         const prevGrid = eng.gridHelper.visible;
         const prevRing = eng.selectionRing.visible;
         const prevGizmo = eng.gizmo.getHelper().visible;
@@ -614,13 +1358,40 @@ export const RoomViewport = forwardRef<RoomViewportHandle, RoomViewportProps>(
         eng.gizmo.getHelper().visible = false;
         eng.gizmo.detach();
 
-        const targetPR =
-          quality === 'ultra' ? (eng.isSoftwareGl ? 1.5 : 2.5) : quality === 'high' ? (eng.isSoftwareGl ? 1.15 : 1.75) : 0.9;
-        eng.renderer.setPixelRatio(targetPR);
+        const maxTex = eng.renderer.capabilities.maxTextureSize ?? 2048;
+        const want4k = resolution === '4k' && !eng.isSoftwareGl && maxTex >= 4096;
+        const want1080 = resolution === '1080p' || (resolution === '4k' && !want4k);
+
+        if (want4k) {
+          eng.renderer.setPixelRatio(1);
+          eng.renderer.setSize(3840, 2160, false);
+          eng.camera.aspect = 16 / 9;
+          eng.camera.updateProjectionMatrix();
+        } else if (want1080) {
+          const w = eng.isSoftwareGl ? 1280 : 1920;
+          const h = eng.isSoftwareGl ? 720 : 1080;
+          eng.renderer.setPixelRatio(1);
+          eng.renderer.setSize(w, h, false);
+          eng.camera.aspect = 16 / 9;
+          eng.camera.updateProjectionMatrix();
+        } else {
+          const targetPR =
+            quality === 'ultra' ? (eng.isSoftwareGl ? 1.5 : 2.5) : quality === 'high' ? (eng.isSoftwareGl ? 1.15 : 1.75) : 0.9;
+          eng.renderer.setPixelRatio(targetPR);
+        }
+
         eng.renderer.render(eng.scene, eng.camera);
         const dataUrl = eng.renderer.domElement.toDataURL('image/png');
 
-        eng.renderer.setPixelRatio(prevPR);
+        // Restore live viewport dimensions, aspect, and overlays
+        if (want4k || want1080) {
+          eng.renderer.setPixelRatio(prevPR);
+          eng.renderer.setSize(prevSize.x, prevSize.y, false);
+          eng.camera.aspect = prevAspect;
+          eng.camera.updateProjectionMatrix();
+        } else {
+          eng.renderer.setPixelRatio(prevPR);
+        }
         eng.gridHelper.visible = prevGrid;
         eng.selectionRing.visible = prevRing;
         eng.gizmo.getHelper().visible = prevGizmo;
@@ -634,10 +1405,150 @@ export const RoomViewport = forwardRef<RoomViewportHandle, RoomViewportProps>(
         eng.requestRender();
         return dataUrl;
       },
+      capturePresetSnapshot(
+        preset: CameraPresetId,
+        quality: RenderQuality,
+        resolution: RenderOutputResolution = 'viewport'
+      ): string | null {
+        const eng = engineRef.current;
+        if (!eng) return null;
+        const d = sceneDocRef.current.dimensions;
+        const prevPos = eng.camera.position.clone();
+        const prevTarget = eng.orbit.target.clone();
+        const prevPR = eng.renderer.getPixelRatio();
+        const prevSize = new THREE.Vector2();
+        eng.renderer.getSize(prevSize);
+        const prevAspect = eng.camera.aspect;
+        const prevGrid = eng.gridHelper.visible;
+        const prevRing = eng.selectionRing.visible;
+        const prevGizmo = eng.gizmo.getHelper().visible;
+
+        if (preset === 'wide') {
+          eng.camera.position.set(d.width * 0.95, d.height * 1.32, d.length * 1.2);
+          eng.orbit.target.set(0, 0.65, -0.15);
+        } else if (preset === 'eye_level') {
+          eng.camera.position.set(d.width * 0.28, 1.58, d.length * 0.44);
+          eng.orbit.target.set(-0.15, 1.15, -d.length * 0.35);
+        } else if (preset === 'corner') {
+          eng.camera.position.set(d.width * 0.46, 2.05, d.length * 0.46);
+          eng.orbit.target.set(-d.width * 0.2, 0.75, -d.length * 0.2);
+        } else if (preset === 'top') {
+          eng.camera.position.set(0, Math.max(d.width, d.length) * 1.45, 0.01);
+          eng.orbit.target.set(0, 0, 0);
+        } else if (preset === 'front') {
+          eng.camera.position.set(0, d.height * 0.62, d.length * 1.55);
+          eng.orbit.target.set(0, d.height * 0.36, -0.35);
+        }
+
+        eng.gridHelper.visible = false;
+        eng.selectionRing.visible = false;
+        eng.gizmo.getHelper().visible = false;
+        eng.gizmo.detach();
+        eng.camera.lookAt(eng.orbit.target);
+        eng.camera.updateMatrixWorld();
+
+        const use1080 = resolution !== 'viewport';
+        if (use1080) {
+          const w = eng.isSoftwareGl ? 1280 : 1920;
+          const h = eng.isSoftwareGl ? 720 : 1080;
+          eng.renderer.setPixelRatio(1);
+          eng.renderer.setSize(w, h, false);
+          eng.camera.aspect = 16 / 9;
+          eng.camera.updateProjectionMatrix();
+        } else {
+          const targetPR = quality === 'ultra' ? (eng.isSoftwareGl ? 1.35 : 2.0) : quality === 'high' ? 1.35 : 0.9;
+          eng.renderer.setPixelRatio(targetPR);
+        }
+
+        eng.renderer.render(eng.scene, eng.camera);
+        const dataUrl = eng.renderer.domElement.toDataURL('image/png');
+
+        if (use1080) {
+          eng.renderer.setPixelRatio(prevPR);
+          eng.renderer.setSize(prevSize.x, prevSize.y, false);
+          eng.camera.aspect = prevAspect;
+          eng.camera.updateProjectionMatrix();
+        } else {
+          eng.renderer.setPixelRatio(prevPR);
+        }
+        eng.camera.position.copy(prevPos);
+        eng.orbit.target.copy(prevTarget);
+        eng.camera.lookAt(prevTarget);
+        eng.orbit.update();
+        eng.gridHelper.visible = prevGrid;
+        eng.selectionRing.visible = prevRing;
+        eng.gizmo.getHelper().visible = prevGizmo;
+        if (selectedIdRef.current) {
+          const item = sceneDocRef.current.items.find((i) => i.id === selectedIdRef.current);
+          const grp = eng.itemMap.get(selectedIdRef.current);
+          if (item && grp && !item.locked && !item.hidden) eng.gizmo.attach(grp);
+        }
+        eng.requestRender();
+        return dataUrl;
+      },
+      captureBuildingSnapshot(mode: 'building' | 'exploded', quality: RenderQuality): string | null {
+        const eng = engineRef.current;
+        if (!eng) return null;
+        const doc = syncActiveFloorIntoBuilding(sceneDocRef.current);
+        if (!isMultiFloor(doc)) return null;
+        const prevPos = eng.camera.position.clone();
+        const prevTarget = eng.orbit.target.clone();
+        const prevPR = eng.renderer.getPixelRatio();
+        const prevGrid = eng.gridHelper.visible;
+        const prevRing = eng.selectionRing.visible;
+        const prevGizmo = eng.gizmo.getHelper().visible;
+        const prevMode = buildingModeRef.current;
+
+        rebuildBuildingAndStairs(doc, mode);
+        const elevs = getFloorElevations(doc).filter((e) => e.floor.visible !== false);
+        const totalH =
+          elevs.length > 0
+            ? elevs[elevs.length - 1].topY + (mode === 'exploded' ? (elevs.length - 1) * explodeGapRef.current : 0)
+            : doc.dimensions.height;
+        const span = Math.max(doc.dimensions.width, doc.dimensions.length);
+        const dist = Math.max(10.5, span * 1.4 + totalH * 0.92);
+
+        eng.camera.position.set(dist * 0.72, totalH * 0.68 + 1.8, dist * 0.88);
+        eng.orbit.target.set(0, totalH * 0.44, 0);
+        eng.camera.lookAt(eng.orbit.target);
+        eng.camera.updateMatrixWorld();
+
+        const targetPR = quality === 'ultra' ? (eng.isSoftwareGl ? 1.35 : 2.0) : quality === 'high' ? 1.35 : 0.9;
+        eng.renderer.setPixelRatio(targetPR);
+        eng.renderer.render(eng.scene, eng.camera);
+        const dataUrl = eng.renderer.domElement.toDataURL('image/png');
+
+        rebuildBuildingAndStairs(doc, prevMode);
+        eng.camera.position.copy(prevPos);
+        eng.orbit.target.copy(prevTarget);
+        eng.camera.lookAt(prevTarget);
+        eng.orbit.update();
+        eng.renderer.setPixelRatio(prevPR);
+        eng.gridHelper.visible = prevGrid;
+        eng.selectionRing.visible = prevRing;
+        eng.gizmo.getHelper().visible = prevGizmo;
+        eng.requestRender();
+        return dataUrl;
+      },
       resetCamera() {
         const eng = engineRef.current;
         if (!eng) return;
-        const d = sceneDocRef.current.dimensions;
+        const doc = sceneDocRef.current;
+        const d = doc.dimensions;
+        if (buildingModeRef.current !== 'floor' && isMultiFloor(doc)) {
+          const elevs = getFloorElevations(doc).filter((e) => e.floor.visible !== false);
+          const totalH =
+            elevs.length > 0
+              ? elevs[elevs.length - 1].topY +
+                (buildingModeRef.current === 'exploded' ? (elevs.length - 1) * explodeGapRef.current : 0)
+              : d.height;
+          const dist = Math.max(10.5, Math.max(d.width, d.length) * 1.4 + totalH * 0.92);
+          eng.startCameraTransition(
+            new THREE.Vector3(dist * 0.72, totalH * 0.68 + 1.8, dist * 0.88),
+            new THREE.Vector3(0, totalH * 0.44, 0)
+          );
+          return;
+        }
         eng.startCameraTransition(
           new THREE.Vector3(d.width * 0.92, d.height * 1.42, d.length * 1.12),
           new THREE.Vector3(-0.2, 0.72, -0.25)
@@ -789,8 +1700,21 @@ export const RoomViewport = forwardRef<RoomViewportHandle, RoomViewportProps>(
       scene.add(fillLight);
 
       const warmPool = new THREE.PointLight('#FFD89D', 1.1, 14, 1.8);
-      warmPool.position.set(0, 2.55, 0);
+      warmPool.position.set(0, 2.25, 0.1);
       scene.add(warmPool);
+
+      const ceilingLight = new THREE.PointLight('#FFF0D6', 0.65, 16, 1.6);
+      ceilingLight.position.set(0, initDims.height - 0.16, -0.2);
+      scene.add(ceilingLight);
+
+      const spotLight = new THREE.SpotLight('#FFF2DE', 0.85, 16, Math.PI / 3.8, 0.68, 1.5);
+      spotLight.position.set(initDims.width * 0.18, initDims.height - 0.16, -initDims.length * 0.18);
+      spotLight.target.position.set(0, 0.35, 0);
+      spotLight.shadow.mapSize.width = 1024;
+      spotLight.shadow.mapSize.height = 1024;
+      spotLight.shadow.bias = -0.0005;
+      scene.add(spotLight);
+      scene.add(spotLight.target);
 
       // Studio window softbox RectAreaLight (skipped on software WebGL for performance)
       let windowSoftbox: THREE.RectAreaLight | undefined;
@@ -804,8 +1728,13 @@ export const RoomViewport = forwardRef<RoomViewportHandle, RoomViewportProps>(
 
       const roomGroup = new THREE.Group();
       const itemsGroup = new THREE.Group();
+      const stairsGroup = new THREE.Group();
+      const buildingGroup = new THREE.Group();
+      buildingGroup.visible = false;
       scene.add(roomGroup);
       scene.add(itemsGroup);
+      scene.add(stairsGroup);
+      scene.add(buildingGroup);
 
       const gridHelper = new THREE.GridHelper(10, 20, '#8A7152', '#C5BEB2');
       gridHelper.position.y = 0.004;
@@ -900,33 +1829,87 @@ export const RoomViewport = forwardRef<RoomViewportHandle, RoomViewportProps>(
             }
           }
 
-          // First-person WASD walkthrough movement
+          // Smooth vertical Exploded View floor separation animation
+          if (
+            viewModeRef.current !== 'walkthrough' &&
+            isMultiFloor(sceneDocRef.current) &&
+            animFloorEntriesRef.current.length > 1 &&
+            Math.abs(explodedAnimRef.current - explodedTargetRef.current) > 0.005
+          ) {
+            const k = 1 - Math.exp(-7 * dt);
+            explodedAnimRef.current += (explodedTargetRef.current - explodedAnimRef.current) * k;
+            const gapNow = explodeGapRef.current * explodedAnimRef.current;
+            for (const fe of animFloorEntriesRef.current) {
+              fe.grp.position.y = fe.baseY + fe.idx * gapNow;
+            }
+            for (const se of animStairEntriesRef.current) {
+              se.grp.position.y = se.baseY + se.fromIdx * gapNow;
+            }
+            needsAnother = true;
+          } else if (Math.abs(explodedAnimRef.current - explodedTargetRef.current) <= 0.005 && explodedAnimRef.current !== explodedTargetRef.current) {
+            explodedAnimRef.current = explodedTargetRef.current;
+          }
+
+          // First-person WASD walkthrough movement with REAL MULTI-STOREY STAIR CLIMBING!
           if (viewModeRef.current === 'walkthrough' && pressedKeys.size > 0) {
             camera.getWorldDirection(_fwd);
             _fwd.y = 0;
-            _fwd.normalize();
+            if (_fwd.lengthSq() > 0.0001) _fwd.normalize();
             _right.crossVectors(_fwd, _up).normalize();
             const speed = 2.6 * dt;
+            let moveX = 0;
+            let moveZ = 0;
             if (pressedKeys.has('KeyW') || pressedKeys.has('ArrowUp')) {
-              camera.position.addScaledVector(_fwd, speed);
-              orbit.target.addScaledVector(_fwd, speed);
+              moveX += _fwd.x * speed;
+              moveZ += _fwd.z * speed;
             }
             if (pressedKeys.has('KeyS') || pressedKeys.has('ArrowDown')) {
-              camera.position.addScaledVector(_fwd, -speed);
-              orbit.target.addScaledVector(_fwd, -speed);
+              moveX -= _fwd.x * speed;
+              moveZ -= _fwd.z * speed;
             }
             if (pressedKeys.has('KeyD') || pressedKeys.has('ArrowRight')) {
-              camera.position.addScaledVector(_right, speed);
-              orbit.target.addScaledVector(_right, speed);
+              moveX += _right.x * speed;
+              moveZ += _right.z * speed;
             }
             if (pressedKeys.has('KeyA') || pressedKeys.has('ArrowLeft')) {
-              camera.position.addScaledVector(_right, -speed);
-              orbit.target.addScaledVector(_right, -speed);
+              moveX -= _right.x * speed;
+              moveZ -= _right.z * speed;
             }
-            const dims = sceneDocRef.current.dimensions;
-            camera.position.x = THREE.MathUtils.clamp(camera.position.x, -dims.width / 2 + 0.45, dims.width / 2 - 0.45);
-            camera.position.z = THREE.MathUtils.clamp(camera.position.z, -dims.length / 2 + 0.45, dims.length / 2 - 0.45);
-            camera.position.y = 1.62;
+
+            const doc = syncActiveFloorIntoBuilding(sceneDocRef.current);
+            if (isMultiFloor(doc)) {
+              const prevX = camera.position.x;
+              const prevZ = camera.position.z;
+              const nextX = prevX + moveX;
+              const nextZ = prevZ + moveZ;
+              const hit = getWalkableSurfaceAt(doc, nextX, nextZ, walkerFootYRef.current);
+              if (hit) {
+                const dyTarget = hit.y - walkerFootYRef.current;
+                const eyeHeight = 1.58;
+                const nextFootY = walkerFootYRef.current + dyTarget * Math.min(1, 14 * dt);
+                const actualDy = nextFootY - walkerFootYRef.current;
+                walkerFootYRef.current = nextFootY;
+                camera.position.set(nextX, nextFootY + eyeHeight, nextZ);
+                orbit.target.x += moveX;
+                orbit.target.z += moveZ;
+                orbit.target.y += actualDy;
+
+                const label = hit.onStairId
+                  ? 'On Staircase · climbing between floors'
+                  : (getFloorElevations(doc).find((e) => e.floor.id === hit.floorId)?.floor.name ?? 'Walkthrough');
+                if (label !== lastWalkLabelRef.current) {
+                  lastWalkLabelRef.current = label;
+                  onWalkLocRef.current?.(label);
+                }
+              }
+            } else {
+              const dims = doc.dimensions;
+              camera.position.x = THREE.MathUtils.clamp(camera.position.x + moveX, -dims.width / 2 + 0.45, dims.width / 2 - 0.45);
+              camera.position.z = THREE.MathUtils.clamp(camera.position.z + moveZ, -dims.length / 2 + 0.45, dims.length / 2 - 0.45);
+              orbit.target.x += moveX;
+              orbit.target.z += moveZ;
+              camera.position.y = 1.62;
+            }
             needsAnother = true;
           }
 
@@ -977,11 +1960,15 @@ export const RoomViewport = forwardRef<RoomViewportHandle, RoomViewportProps>(
         gizmo,
         roomGroup,
         itemsGroup,
+        stairsGroup,
+        buildingGroup,
         gridHelper,
         hemiLight,
         keyLight,
         fillLight,
         warmPool,
+        ceilingLight,
+        spotLight,
         windowSoftbox,
         selectionRing,
         itemMap: new Map(),
@@ -991,6 +1978,7 @@ export const RoomViewport = forwardRef<RoomViewportHandle, RoomViewportProps>(
         contactShadowTex,
         plasterBumpTex,
         wallDisposes: [],
+        buildingDisposes: [],
         isSoftwareGl,
         requestRender,
         startCameraTransition,
@@ -1059,18 +2047,32 @@ export const RoomViewport = forwardRef<RoomViewportHandle, RoomViewportProps>(
         _ndc.x = ((e.clientX - rect.left) / rect.width) * 2 - 1;
         _ndc.y = -((e.clientY - rect.top) / rect.height) * 2 + 1;
         raycaster.setFromCamera(_ndc, camera);
-        const hits = raycaster.intersectObjects(itemsGroup.children, true);
-        for (const hit of hits) {
+        const stairRoot = buildingModeRef.current === 'floor' ? stairsGroup.children : buildingGroup.children;
+        const stairHits = raycaster.intersectObjects(stairRoot, true);
+        for (const hit of stairHits) {
           let curr: THREE.Object3D | null = hit.object;
-          while (curr && !curr.userData.itemId) {
+          while (curr && !curr.userData.stairId && !curr.userData.itemId) {
             curr = curr.parent;
           }
-          if (curr?.userData.itemId && curr.visible) {
-            onSelectRef.current(curr.userData.itemId as string);
+          if (curr?.userData.stairId) {
+            onSelectStairRef.current?.(curr.userData.stairId as string);
             return;
           }
         }
-        onSelectRef.current(null);
+        if (buildingModeRef.current === 'floor') {
+          const hits = raycaster.intersectObjects(itemsGroup.children, true);
+          for (const hit of hits) {
+            let curr: THREE.Object3D | null = hit.object;
+            while (curr && !curr.userData.itemId) {
+              curr = curr.parent;
+            }
+            if (curr?.userData.itemId && curr.visible) {
+              onSelectRef.current(curr.userData.itemId as string);
+              return;
+            }
+          }
+          onSelectRef.current(null);
+        }
       };
       renderer.domElement.addEventListener('pointerdown', onPointerDown);
       renderer.domElement.addEventListener('pointerup', onPointerUp);
@@ -1122,10 +2124,11 @@ export const RoomViewport = forwardRef<RoomViewportHandle, RoomViewportProps>(
       ro.observe(container);
 
       // Initial scene build
-      gridHelper.visible = showGrid;
+      gridHelper.visible = showGrid && buildingModeRef.current === 'floor';
       applyLighting(sceneDocRef.current);
       rebuildRoomShell(sceneDocRef.current);
       syncFurniture(sceneDocRef.current.items);
+      rebuildBuildingAndStairs(sceneDocRef.current);
       if (!isSoftwareGl) {
         renderer.compile(scene, camera);
       }
@@ -1149,24 +2152,31 @@ export const RoomViewport = forwardRef<RoomViewportHandle, RoomViewportProps>(
         plasterBumpTex.dispose();
         engineRef.current?.floorDispose?.();
         for (const wd of engineRef.current?.wallDisposes ?? []) wd();
+        for (const bd of engineRef.current?.buildingDisposes ?? []) bd();
         engineRef.current?.ceilingTex?.dispose();
         engineRef.current?.customModelCache.forEach((grp) => disposeGroup(grp));
         engineRef.current?.customModelCache.clear();
         disposeGroup(roomGroup);
         disposeGroup(itemsGroup);
+        disposeGroup(stairsGroup);
+        disposeGroup(buildingGroup);
         renderer.dispose();
         engineRef.current = null;
       };
     }, []);
 
-    // Sync scene mutations (dimensions, surfaces, lighting, items, render settings)
+    // Sync scene mutations (dimensions, surfaces, lighting, items, floors, staircases, preview, render settings)
     useEffect(() => {
       const eng = engineRef.current;
       if (!eng) return;
       applyLighting(sceneDoc);
       rebuildRoomShell(sceneDoc);
       syncFurniture(sceneDoc.items);
-      eng.gridHelper.visible = showGrid;
+      rebuildBuildingAndStairs(sceneDoc);
+      eng.gridHelper.visible =
+        showGrid &&
+        viewMode !== 'walkthrough' &&
+        (buildingViewMode === 'floor' || !isMultiFloor(sceneDoc));
       if (!eng.isSoftwareGl && renderSettings) {
         const pr =
           renderSettings.quality === 'ultra'
@@ -1177,15 +2187,46 @@ export const RoomViewport = forwardRef<RoomViewportHandle, RoomViewportProps>(
         eng.renderer.setPixelRatio(pr);
       }
       eng.requestRender();
-    }, [sceneDoc, showGrid, darkTheme, renderSettings]);
+    }, [sceneDoc, showGrid, darkTheme, renderSettings, buildingViewMode, explodeGap, selectedStairId, previewStaircase]);
 
-    // Sync theme backdrop
+    // Frame full multi-storey or exploded building smoothly when switching exploration mode
     useEffect(() => {
       const eng = engineRef.current;
       if (!eng) return;
-      const bg = darkTheme ? '#171613' : '#EAE6DE';
-      eng.scene.background = new THREE.Color(bg);
-      eng.scene.fog = new THREE.Fog(bg, 18, 42);
+      if (viewModeRef.current === 'walkthrough') return;
+      const doc = sceneDocRef.current;
+      const d = doc.dimensions;
+      explodedTargetRef.current = buildingViewMode === 'exploded' ? 1 : 0;
+      if (buildingViewMode !== 'floor' && isMultiFloor(doc)) {
+        eng.orbit.maxDistance = 42;
+        eng.orbit.maxPolarAngle = Math.PI * 0.56;
+        const elevs = getFloorElevations(doc).filter((e) => e.floor.visible !== false);
+        const totalH =
+          elevs.length > 0
+            ? elevs[elevs.length - 1].topY +
+              (buildingViewMode === 'exploded' ? (elevs.length - 1) * explodeGapRef.current : 0)
+            : d.height;
+        const dist = Math.max(10.5, Math.max(d.width, d.length) * 1.4 + totalH * 0.92);
+        eng.startCameraTransition(
+          new THREE.Vector3(dist * 0.72, totalH * 0.68 + 1.8, dist * 0.88),
+          new THREE.Vector3(0, totalH * 0.44, 0)
+        );
+      } else {
+        eng.orbit.maxDistance = 19;
+        eng.orbit.maxPolarAngle = Math.PI * 0.49;
+        eng.startCameraTransition(
+          new THREE.Vector3(d.width * 0.92, d.height * 1.42, d.length * 1.12),
+          new THREE.Vector3(-0.2, 0.72, -0.25)
+        );
+      }
+      eng.requestRender();
+    }, [buildingViewMode]);
+
+    // Sync theme backdrop using current lighting preset atmosphere
+    useEffect(() => {
+      const eng = engineRef.current;
+      if (!eng) return;
+      applyLighting(sceneDocRef.current);
       eng.requestRender();
     }, [darkTheme]);
 
@@ -1224,15 +2265,19 @@ export const RoomViewport = forwardRef<RoomViewportHandle, RoomViewportProps>(
     useEffect(() => {
       const eng = engineRef.current;
       if (!eng) return;
-      const d = sceneDocRef.current.dimensions;
-      rebuildRoomShell(sceneDocRef.current);
+      const doc = syncActiveFloorIntoBuilding(sceneDocRef.current);
+      const d = doc.dimensions;
+      rebuildRoomShell(doc);
+      rebuildBuildingAndStairs(doc);
 
       if (viewMode === 'top') {
+        onWalkLocRef.current?.(null);
         eng.orbit.maxPolarAngle = Math.PI * 0.49;
         _camGoal.set(0, Math.max(d.width, d.length) * 1.45, 0.01);
         _camTarget.set(0, 0, 0);
         eng.startCameraTransition(_camGoal, _camTarget);
       } else if (viewMode === 'front') {
+        onWalkLocRef.current?.(null);
         eng.orbit.maxPolarAngle = Math.PI * 0.52;
         _camGoal.set(0, d.height * 0.62, d.length * 1.55);
         _camTarget.set(0, d.height * 0.36, -0.35);
@@ -1241,17 +2286,51 @@ export const RoomViewport = forwardRef<RoomViewportHandle, RoomViewportProps>(
         eng.gizmo.detach();
         eng.selectionRing.visible = false;
         eng.orbit.maxPolarAngle = Math.PI * 0.85;
-        _camGoal.set(0, 1.62, Math.max(0.5, d.length * 0.36));
-        _camTarget.set(0, 1.45, -d.length * 0.35);
-        eng.startCameraTransition(_camGoal, _camTarget);
+        eng.orbit.minDistance = 0.4;
+        eng.orbit.maxDistance = 24;
+
+        if (isMultiFloor(doc)) {
+          const elevs = getFloorElevations(doc);
+          const activeElev = elevs.find((e) => e.floor.id === doc.activeFloorId) ?? elevs[0];
+          const footY = activeElev ? activeElev.baseY : 0;
+          walkerFootYRef.current = footY;
+          lastWalkLabelRef.current = activeElev?.floor.name ?? 'Ground Floor';
+          onWalkLocRef.current?.(lastWalkLabelRef.current);
+
+          // Spawn standing neatly facing the staircase approach so climbing is immediately intuitive!
+          const stair = (doc.staircases ?? []).find((s) => s.fromFloorId === activeElev?.floor.id);
+          if (stair) {
+            const layout = getStaircaseLocalLayout(stair);
+            const entryW = localToWorldXZ(layout.entryLocal.x, layout.entryLocal.z, stair);
+            const lookW = localToWorldXZ(layout.entryLocal.x, layout.entryLocal.z + 1.2, stair);
+            const camX = THREE.MathUtils.clamp(entryW.x, -d.width / 2 + 0.5, d.width / 2 - 0.5);
+            const camZ = THREE.MathUtils.clamp(entryW.z, -d.length / 2 + 0.5, d.length / 2 - 0.5);
+            eng.camera.position.set(camX, footY + 1.58, camZ);
+            eng.orbit.target.set(lookW.x, footY + 1.48, lookW.z);
+            eng.orbit.update();
+          } else {
+            eng.camera.position.set(0, footY + 1.58, Math.max(0.5, d.length * 0.34));
+            eng.orbit.target.set(0, footY + 1.45, -d.length * 0.35);
+            eng.orbit.update();
+          }
+          eng.requestRender();
+        } else {
+          onWalkLocRef.current?.(null);
+          _camGoal.set(0, 1.62, Math.max(0.5, d.length * 0.36));
+          _camTarget.set(0, 1.45, -d.length * 0.35);
+          eng.startCameraTransition(_camGoal, _camTarget);
+        }
       } else if (viewMode === 'turntable') {
+        onWalkLocRef.current?.(null);
         eng.orbit.maxPolarAngle = Math.PI * 0.49;
         _camGoal.set(d.width * 0.92, d.height * 1.38, d.length * 1.05);
         _camTarget.set(0, 0.65, 0);
         eng.startCameraTransition(_camGoal, _camTarget);
         eng.requestRender();
       } else {
+        onWalkLocRef.current?.(null);
         eng.orbit.maxPolarAngle = Math.PI * 0.49;
+        eng.orbit.minDistance = 2.0;
         _camGoal.set(d.width * 0.92, d.height * 1.42, d.length * 1.12);
         _camTarget.set(-0.2, 0.72, -0.25);
         eng.startCameraTransition(_camGoal, _camTarget);

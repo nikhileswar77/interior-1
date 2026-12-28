@@ -51,8 +51,10 @@ export type MaterialSampleType =
 
 export type LightingPreset =
   | 'morning_daylight'
+  | 'afternoon_sunlight'
   | 'golden_hour'
   | 'evening_warm'
+  | 'night_time'
   | 'studio_neutral';
 
 export type FlooringMaterialId =
@@ -127,14 +129,26 @@ export type RenderQuality = 'draft' | 'high' | 'ultra';
 export type MeasurementUnit = 'metric' | 'imperial';
 export type StudioUiMode = 'simple' | 'design' | 'professional';
 
+export type RenderOutputResolution = 'viewport' | '1080p' | '4k';
+
 export type MaterialType =
   | 'default'
   | 'fabric'
-  | 'leather'
+  | 'linen'
   | 'velvet'
+  | 'suede'
+  | 'leather'
   | 'wood'
+  | 'brushed_metal'
   | 'metal'
-  | 'glass';
+  | 'glass'
+  | 'marble'
+  | 'granite'
+  | 'stone'
+  | 'concrete'
+  | 'ceramic'
+  | 'tiles'
+  | 'painted';
 
 export type WallSurfaceType =
   | 'plaster'
@@ -157,9 +171,17 @@ export interface CustomModelRef {
 
 export interface ItemMaterialOverride {
   materialType?: MaterialType;
-  roughness?: number;  // 0 - 1
-  metalness?: number;  // 0 - 1
-  opacity?: number;    // 0.15 - 1
+  roughness?: number;     // 0 - 1
+  metalness?: number;     // 0 - 1
+  opacity?: number;       // 0.1 - 1
+  textureScale?: number;  // 0.25 - 4
+  normalScale?: number;   // 0 - 2
+  aoStrength?: number;    // 0 - 1.5
+  clearcoat?: number;     // 0 - 1
+  ior?: number;           // 1.0 - 2.33
+  transmission?: number;  // 0 - 1
+  anisotropy?: number;    // 0 - 1
+  sheen?: number;         // 0 - 1
 }
 
 export interface WallConfig {
@@ -223,6 +245,30 @@ export interface LightingConfig {
   brightness: number; // 0.5 - 1.6
   exposure: number;   // 0.75 - 1.45
   warmth: number;     // 0 (cool) - 1 (warm)
+  /** White balance shift: -1 (cool crisp daylight) to +1 (warm tungsten editorial) */
+  whiteBalance?: number;
+  /** Horizontal sun angle in degrees (0 - 360) */
+  sunAzimuth?: number;
+  /** Vertical sun elevation in degrees (5 - 85) */
+  sunElevation?: number;
+  /** Directional sunlight intensity multiplier (0 - 2.2) */
+  sunIntensity?: number;
+  /** Hemisphere/ambient fill intensity (0.1 - 1.5) */
+  ambientIntensity?: number;
+  /** Flush ceiling light intensity (0 - 2.0) */
+  ceilingLightIntensity?: number;
+  /** Pendant/chandelier accent light intensity (0 - 2.0) */
+  pendantLightIntensity?: number;
+  /** Focused architectural spotlight intensity (0 - 2.5) */
+  spotLightIntensity?: number;
+  /** Artificial light colour temperature in Kelvin (2000 - 6500) */
+  artificialColorTemp?: number;
+  /** Optional custom tint colour for artificial fixtures */
+  artificialColor?: string;
+  /** Shadow blur radius for soft shadows (1 - 4) */
+  shadowSoftness?: number;
+  /** Viewport lighting simulation mode */
+  qualityMode?: 'preview' | 'high';
 }
 
 export interface SceneItem {
@@ -280,6 +326,16 @@ export interface SceneDocument {
   lighting: LightingConfig;
   items: SceneItem[];
   viewpoints?: CameraViewpoint[];
+  designStyle?: string;
+  recommendations?: string[];
+  /** Multi-storey building levels ordered bottom to top (optional; undefined = legacy single-floor scene) */
+  floors?: BuildingFloor[];
+  /** Currently active/edited floor ID inside floors[] */
+  activeFloorId?: string;
+  /** Structural slab thickness between floors in meters (default 0.22m) */
+  slabThickness?: number;
+  /** Inter-floor staircases connecting levels */
+  staircases?: StaircaseConfig[];
   updatedAt: string;
 }
 
@@ -389,7 +445,25 @@ export type DesignCommand =
     }
   | { type: 'set_floor_material'; material: FlooringMaterialId; colorTint?: string; roughness?: number }
   | { type: 'set_ceiling_finish'; finish: CeilingFinishId; color?: string; showCeiling?: boolean }
-  | { type: 'set_lighting'; preset?: LightingPreset; brightness?: number; exposure?: number; warmth?: number }
+  | {
+      type: 'set_lighting';
+      preset?: LightingPreset;
+      brightness?: number;
+      exposure?: number;
+      warmth?: number;
+      sunAzimuth?: number;
+      sunElevation?: number;
+      sunIntensity?: number;
+      ambientIntensity?: number;
+      ceilingLightIntensity?: number;
+      pendantLightIntensity?: number;
+      spotLightIntensity?: number;
+      artificialColorTemp?: number;
+      artificialColor?: string;
+      whiteBalance?: number;
+      shadowSoftness?: number;
+      qualityMode?: 'preview' | 'high';
+    }
   | { type: 'add_item'; assetId: string; x?: number; z?: number; rotationY?: number; variantId?: string }
   | { type: 'replace_item'; targetItemId?: string; targetCategory?: AssetCategory; newAssetId: string; variantId?: string }
   | { type: 'move_item'; itemId: string; x: number; z: number; y?: number; rotationY?: number }
@@ -544,4 +618,147 @@ export interface PhotoTo3DResult {
   placedAssetCount: number;
   preservedOpeningsCount: number;
 }
+
+export type MoodboardElementKind =
+  | 'wall'
+  | 'flooring'
+  | 'furniture'
+  | 'lighting'
+  | 'fabric'
+  | 'material'
+  | 'decor';
+
+export interface MoodboardElement {
+  id: string;
+  kind: MoodboardElementKind;
+  label: string;
+  title: string;
+  description: string;
+  colorHex: string;
+  secondaryHex?: string;
+  /** Linked catalog asset ID, floor ID, or wall finish ID when available */
+  assetId?: string;
+  floorMaterialId?: FlooringMaterialId;
+  wallFinishId?: WallFinishId;
+  variantId?: string;
+  materialType?: MaterialType;
+  estimatedPriceUsd?: number;
+  inLibrary: boolean;
+}
+
+export interface MoodboardDocument {
+  id: string;
+  title: string;
+  style: string;
+  roomType: RoomCategory;
+  preferredColors: string[];
+  budgetUsd?: number;
+  summary: string;
+  recommendations: string[];
+  suggestedLightingPreset: LightingPreset;
+  elements: MoodboardElement[];
+  source: 'ai' | 'curated';
+  createdAt: string;
+}
+
+export type ComparisonSourceKind = 'original_photo' | 'baseline_3d' | 'ai_preview' | 'render_3d';
+
+export interface ComparisonImageEntry {
+  id: string;
+  label: string;
+  sourceKind: ComparisonSourceKind;
+  dataUrl: string;
+  note?: string;
+  createdAt: string;
+}
+
+export interface SavedComparison {
+  id: string;
+  projectName: string;
+  beforeLabel: string;
+  beforeSourceKind: ComparisonSourceKind;
+  afterLabel: string;
+  afterSourceKind: ComparisonSourceKind;
+  thumbnailDataUrl: string;
+  createdAt: string;
+}
+
+export type StaircaseType =
+  | 'straight'
+  | 'l_shaped'
+  | 'u_shaped'
+  | 'spiral'
+  | 'floating'
+  | 'curved';
+
+export type StaircaseMaterial =
+  | 'oak'
+  | 'walnut'
+  | 'travertine'
+  | 'concrete'
+  | 'steel'
+  | 'marble';
+
+export type StaircaseRailingStyle =
+  | 'balusters'
+  | 'glass'
+  | 'minimal_cable'
+  | 'none';
+
+export type BuildingViewMode = 'floor' | 'building' | 'exploded';
+
+export interface BuildingFloor {
+  id: string;
+  name: string;
+  /** 0 = Ground floor, 1 = First floor, 2 = Second floor, etc. */
+  levelIndex: number;
+  /** Clear room dimensions for this floor */
+  dimensions: RoomDimensions;
+  /** Explicit floor-to-floor height (defaults to ceiling height + slab thickness) */
+  floorToFloorHeight?: number;
+  openings: WallOpening[];
+  surfaces: RoomSurfaces;
+  items: SceneItem[];
+  visible: boolean;
+  /** Optional structural wall perimeter alignment note */
+  sharedWalls?: boolean;
+}
+
+export interface StaircaseConfig {
+  id: string;
+  name: string;
+  type: StaircaseType;
+  fromFloorId: string;
+  toFloorId: string;
+  /** Total vertical rise in meters (synced with floor-to-floor height by default) */
+  totalHeight: number;
+  stepCount: number;
+  stepDepth: number; // going depth (m)
+  width: number;     // clear stair width (m)
+  landingLength: number; // intermediate landing depth (m)
+  material: StaircaseMaterial;
+  color: string;
+  accentColor: string;
+  railingStyle: StaircaseRailingStyle;
+  position: { x: number; z: number };
+  rotationY: number; // radians
+  /** Optional spiral/curved inner radius in meters */
+  radius?: number;
+  /** Turn direction for L / U / spiral / curved stairs */
+  direction?: 'clockwise' | 'counterclockwise';
+}
+
+export interface StairValidationResult {
+  valid: boolean;
+  riserHeight: number;
+  stepDepth: number;
+  comfortValue: number; // 2R + G (ideal ~0.60 - 0.64 m)
+  estimatedHeadroom: number;
+  footprintWidth: number;
+  footprintDepth: number;
+  openingRect: { x: number; z: number; width: number; depth: number };
+  warnings: string[];
+}
+
+
 

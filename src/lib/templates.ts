@@ -1,5 +1,13 @@
 import { createSceneItemFromAsset } from './sceneLogic';
-import type { RoomDimensions, RoomTemplate, SceneDocument, SceneItem } from '../types/scene';
+import { DEFAULT_SLAB_THICKNESS, STAIRCASE_MATERIAL_PRESETS } from './building';
+import type {
+  BuildingFloor,
+  RoomDimensions,
+  RoomTemplate,
+  SceneDocument,
+  SceneItem,
+  StaircaseConfig,
+} from '../types/scene';
 
 function makeItems(
   dims: RoomDimensions,
@@ -315,7 +323,141 @@ const studioScene: SceneDocument = {
   updatedAt: nowIso,
 };
 
+const twoStoreyGroundDims: RoomDimensions = { width: 7.0, length: 6.0, height: 3.0 };
+const twoStoreyFirstDims: RoomDimensions = { width: 7.0, length: 6.0, height: 2.9 };
+const twoStoreyGroundOpenings = [
+  { id: 'tsg_w1', type: 'window' as const, wall: 'west' as const, offset: 0.25, width: 3.0, height: 2.25, sillHeight: 0.3 },
+  { id: 'tsg_d1', type: 'door' as const, wall: 'east' as const, offset: 2.0, width: 0.96, height: 2.2, sillHeight: 0 },
+];
+const twoStoreyGroundSurfaces = {
+  wallColor: '#DDD5C7',
+  wallFinish: 'warm_stone' as const,
+  accentWallColor: '#CFC4B2',
+  accentWallSide: 'north' as const,
+  floorMaterial: 'european_oak' as const,
+  floorColorTint: '#B69773',
+  ceilingFinish: 'matte_white' as const,
+  ceilingColor: '#F0ECE4',
+  showCeiling: true,
+};
+const twoStoreyGroundItems = makeItems(twoStoreyGroundDims, [
+  { id: 'tsg_rug', assetId: 'asset_rug', x: -1.45, z: 0.45, scale: 1.05, variantId: 'stone_border' },
+  { id: 'tsg_sofa', assetId: 'asset_sofa_l', x: -1.55, z: -0.75, rotationY: 0, variantId: 'linen_sand' },
+  { id: 'tsg_coffee', assetId: 'asset_coffee_travertine', x: -1.25, z: 0.65, rotationY: 0, variantId: 'honed_travertine' },
+  { id: 'tsg_chair', assetId: 'asset_armchair_boucle', x: -0.35, z: 1.55, rotationY: -Math.PI * 0.72, variantId: 'olive_linen' },
+  { id: 'tsg_side', assetId: 'asset_side_plinth', x: -3.02, z: -1.0, variantId: 'walnut' },
+  { id: 'tsg_tlamp', assetId: 'asset_table_lamp', x: -3.02, y: 0.54, z: -1.0, variantId: 'raw_clay' },
+  { id: 'tsg_shelf', assetId: 'asset_bookshelf', x: -2.25, z: -2.68, rotationY: 0, scale: 0.9, variantId: 'dark_walnut' },
+  { id: 'tsg_flamp', assetId: 'asset_floor_lamp', x: -0.42, z: -2.35, rotationY: -0.6, variantId: 'bronze_linen' },
+  { id: 'tsg_pendant', assetId: 'asset_pendant', x: -1.25, z: 0.65, variantId: 'alabaster_bronze' },
+  { id: 'tsg_plant', assetId: 'asset_olive_tree', x: -2.85, z: 2.15, variantId: 'limestone_pot' },
+  { id: 'tsg_art', assetId: 'asset_wall_art', x: -1.4, y: 1.68, z: -2.92, scale: 1.15, variantId: 'earth_oak' },
+]);
+
+const twoStoreyFirstOpenings = [
+  { id: 'tsf_w1', type: 'window' as const, wall: 'west' as const, offset: 0.65, width: 2.6, height: 2.1, sillHeight: 0.35 },
+  { id: 'tsf_d1', type: 'door' as const, wall: 'east' as const, offset: 2.0, width: 0.92, height: 2.15, sillHeight: 0 },
+];
+const twoStoreyFirstSurfaces = {
+  wallColor: '#E3DCD0',
+  wallFinish: 'warm_stone' as const,
+  floorMaterial: 'herringbone_oak' as const,
+  floorColorTint: '#BE9F78',
+  ceilingFinish: 'matte_white' as const,
+  ceilingColor: '#F3F1EC',
+  showCeiling: true,
+};
+const twoStoreyFirstItems = makeItems(twoStoreyFirstDims, [
+  { id: 'tsf_rug', assetId: 'asset_rug', x: -1.55, z: 0.65, scale: 0.95, variantId: 'stone_border' },
+  { id: 'tsf_bed', assetId: 'asset_bed_platform', x: -2.18, z: 0.72, rotationY: Math.PI / 2, variantId: 'ivory_oak' },
+  { id: 'tsf_ns1', assetId: 'asset_side_plinth', x: -2.92, z: -0.68, variantId: 'travertine' },
+  { id: 'tsf_ns2', assetId: 'asset_side_plinth', x: -2.92, z: 2.12, variantId: 'travertine' },
+  { id: 'tsf_wardrobe', assetId: 'asset_wardrobe', x: 1.78, z: 2.55, rotationY: Math.PI, variantId: 'linen_lacquer' },
+  { id: 'tsf_chair', assetId: 'asset_armchair_boucle', x: 1.72, z: 1.25, rotationY: -Math.PI * 0.75, variantId: 'olive_linen' },
+  { id: 'tsf_plant', assetId: 'asset_olive_tree', x: -2.85, z: -2.25, scale: 0.85, variantId: 'limestone_pot' },
+  { id: 'tsf_pendant', assetId: 'asset_pendant', x: -1.5, z: 0.72, variantId: 'alabaster_bronze' },
+  { id: 'tsf_art', assetId: 'asset_wall_art', x: -1.45, y: 1.65, z: -2.92, variantId: 'earth_oak' },
+]);
+
+const twoStoreyGroundFloor: BuildingFloor = {
+  id: 'floor_ground',
+  name: 'Ground Floor',
+  levelIndex: 0,
+  dimensions: twoStoreyGroundDims,
+  floorToFloorHeight: Number((twoStoreyGroundDims.height + DEFAULT_SLAB_THICKNESS).toFixed(2)),
+  openings: twoStoreyGroundOpenings,
+  surfaces: twoStoreyGroundSurfaces,
+  items: twoStoreyGroundItems,
+  visible: true,
+  sharedWalls: true,
+};
+
+const twoStoreyFirstFloor: BuildingFloor = {
+  id: 'floor_first',
+  name: 'First Floor',
+  levelIndex: 1,
+  dimensions: twoStoreyFirstDims,
+  floorToFloorHeight: Number((twoStoreyFirstDims.height + DEFAULT_SLAB_THICKNESS).toFixed(2)),
+  openings: twoStoreyFirstOpenings,
+  surfaces: twoStoreyFirstSurfaces,
+  items: twoStoreyFirstItems,
+  visible: true,
+  sharedWalls: true,
+};
+
+const oakPreset = STAIRCASE_MATERIAL_PRESETS.oak;
+const twoStoreyStair: StaircaseConfig = {
+  id: 'stair_demo_l',
+  name: 'Ground Floor → First Floor',
+  type: 'l_shaped',
+  fromFloorId: 'floor_ground',
+  toFloorId: 'floor_first',
+  totalHeight: Number((twoStoreyGroundDims.height + DEFAULT_SLAB_THICKNESS).toFixed(2)),
+  stepCount: 18,
+  stepDepth: 0.25,
+  width: 0.96,
+  landingLength: 0.96,
+  material: 'oak',
+  color: oakPreset.color,
+  accentColor: oakPreset.accentColor,
+  railingStyle: 'glass',
+  // Anchored flush in the North-East corner with Flight 1 along East wall & Flight 2 along North wall
+  position: { x: 1.76, z: -1.26 },
+  rotationY: Math.PI,
+  direction: 'clockwise',
+};
+
+export const twoStoreyScene: SceneDocument = {
+  id: 'tpl_two_storey_residence',
+  name: 'Two-Storey Architectural Residence',
+  roomType: 'living',
+  dimensions: twoStoreyGroundDims,
+  openings: twoStoreyGroundOpenings,
+  surfaces: twoStoreyGroundSurfaces,
+  lighting: {
+    preset: 'golden_hour',
+    brightness: 1.0,
+    exposure: 0.96,
+    warmth: 0.62,
+  },
+  items: twoStoreyGroundItems,
+  floors: [twoStoreyGroundFloor, twoStoreyFirstFloor],
+  activeFloorId: 'floor_ground',
+  slabThickness: DEFAULT_SLAB_THICKNESS,
+  staircases: [twoStoreyStair],
+  updatedAt: nowIso,
+};
+
 export const ROOM_TEMPLATES: RoomTemplate[] = [
+  {
+    id: 'two_storey_residence',
+    name: 'Two-Storey Residence',
+    roomType: 'living',
+    subtitle: 'Living room & upstairs bedroom linked by a corner L-shaped oak stair',
+    areaSqm: Number((twoStoreyGroundDims.width * twoStoreyGroundDims.length * 2).toFixed(1)),
+    thumbnailUrl: '/src/assets/images/showcase_evening_penthouse_1798447467546.jpg',
+    scene: twoStoreyScene,
+  },
   {
     id: 'living',
     name: 'Living Room',

@@ -9,11 +9,13 @@ import {
   buildEditableSceneFromPhotoSpec,
   sanitizePhotoAnalysis,
 } from './src/lib/photoTo3d.ts';
+import { sanitizeMoodboard } from './src/lib/moodboard.ts';
 import type {
   DesignCommand,
   PhotoDesignRequirements,
   PhotoMimeType,
   PhotoRoomAnalysis,
+  RoomCategory,
   SceneDocument,
 } from './src/types/scene.ts';
 
@@ -694,6 +696,150 @@ async function startServer() {
       }
       console.error('Photo generate scene error:', errMsg);
       res.status(502).json({ error: 'Unable to generate the 3D room right now. Please try again.' });
+    }
+  });
+
+  const MOODBOARD_INSTRUCTION = `You are the senior interior design director inside GRUHABUDDY.
+Create a coordinated architectural moodboard as JSON matching the schema.
+Always prioritize exact IDs from the GRUHABUDDY library below whenever possible:
+- Wall finishes (wallFinishId): ${VALID_WALLS}
+- Floor materials (floorMaterialId): ${VALID_FLOORS}
+- Lighting presets (suggestedLightingPreset): ${VALID_LIGHTS}
+- 3D Assets (assetId):
+${VALID_ASSETS_SUMMARY}
+Include 8 to 9 coordinated elements spanning: wall, flooring, furniture (2 items), lighting, fabric, material, and decor (2 items).
+Keep descriptions crisp, warm, and practical. Respect the user's style, preferred colours, room type, and target budget.`;
+
+  const MOODBOARD_SCHEMA = {
+    type: 'object',
+    properties: {
+      title: { type: 'string' },
+      summary: { type: 'string' },
+      suggestedLightingPreset: {
+        type: 'string',
+        enum: [
+          'morning_daylight',
+          'afternoon_sunlight',
+          'golden_hour',
+          'evening_warm',
+          'night_time',
+          'studio_neutral',
+        ],
+      },
+      recommendations: { type: 'array', items: { type: 'string' } },
+      elements: {
+        type: 'array',
+        items: {
+          type: 'object',
+          properties: {
+            kind: {
+              type: 'string',
+              enum: ['wall', 'flooring', 'furniture', 'lighting', 'fabric', 'material', 'decor'],
+            },
+            label: { type: 'string' },
+            title: { type: 'string' },
+            description: { type: 'string' },
+            colorHex: { type: 'string' },
+            secondaryHex: { type: 'string' },
+            assetId: { type: 'string' },
+            floorMaterialId: { type: 'string' },
+            wallFinishId: { type: 'string' },
+            variantId: { type: 'string' },
+            materialType: {
+              type: 'string',
+              enum: ['default', 'fabric', 'leather', 'velvet', 'wood', 'metal', 'glass'],
+            },
+            estimatedPriceUsd: { type: 'number' },
+          },
+          required: ['kind', 'label', 'title', 'description', 'colorHex'],
+        },
+      },
+    },
+    required: ['title', 'summary', 'suggestedLightingPreset', 'recommendations', 'elements'],
+  };
+
+  app.post('/api/moodboard', async (req, res) => {
+    const body = (req.body ?? {}) as {
+      style?: unknown;
+      roomType?: unknown;
+      preferredColors?: unknown;
+      budgetUsd?: unknown;
+      notes?: unknown;
+    };
+
+    const validRooms = new Set<RoomCategory>([
+      'living',
+      'bedroom',
+      'kitchen',
+      'dining',
+      'bathroom',
+      'office',
+      'study',
+      'studio',
+    ]);
+    const style = typeof body.style === 'string' && body.style.trim() ? body.style.trim().slice(0, 60) : 'Modern Luxury';
+    const roomType: RoomCategory =
+      typeof body.roomType === 'string' && validRooms.has(body.roomType as RoomCategory)
+        ? (body.roomType as RoomCategory)
+        : 'living';
+    const preferredColors = Array.isArray(body.preferredColors)
+      ? body.preferredColors.filter((c): c is string => typeof c === 'string' && /^#[0-9a-fA-F]{6}$/.test(c.trim())).slice(0, 6)
+      : [];
+    const budgetUsd =
+      typeof body.budgetUsd === 'number' && Number.isFinite(body.budgetUsd) && body.budgetUsd > 0
+        ? Math.min(500000, Math.round(body.budgetUsd))
+        : undefined;
+    const notes = typeof body.notes === 'string' ? body.notes.trim().slice(0, 400) : '';
+
+    const ai = getGeminiClient();
+    if (!ai) {
+      res.status(503).json({
+        error:
+          'AI moodboard generation requires a configured GEMINI_API_KEY in Settings > Secrets. You can still build a curated studio board directly from the catalog below.',
+      });
+      return;
+    }
+
+    try {
+      const interaction = await ai.interactions.create({
+        model: 'gemini-helium',
+        system_instruction: MOODBOARD_INSTRUCTION,
+        input: `Generate a moodboard for:\n- Style: ${style}\n- Room type: ${roomType}\n- Preferred colours: ${preferredColors.length > 0 ? preferredColors.join(', ') : 'Designer choice'}\n- Target budget (USD): ${budgetUsd ? `$${budgetUsd}` : 'Flexible'}\n- Notes: ${notes || 'None'}`,
+        store: false,
+        generation_config: { thinking_level: 'low' },
+        response_format: {
+          type: 'text',
+          mime_type: 'application/json',
+          schema: MOODBOARD_SCHEMA,
+        },
+      });
+
+      const rawText = interaction.output_text?.trim();
+      if (!rawText) {
+        res.status(502).json({ error: 'Moodboard generator returned an empty response. Please try again.' });
+        return;
+      }
+
+      const parsed = JSON.parse(rawText);
+      const moodboard = sanitizeMoodboard(parsed, { style, roomType, preferredColors, budgetUsd, notes });
+      res.json({ moodboard });
+    } catch (err: unknown) {
+      const status = (err as { status?: number })?.status ?? 500;
+      const errMsg = err instanceof Error ? err.message : 'Unexpected moodboard error.';
+      if (status === 429) {
+        res.status(429).json({
+          error: 'AI quota reached. Please check your API key tier in Settings > Secrets and try again.',
+        });
+        return;
+      }
+      if (status === 400 || status === 403) {
+        res.status(status).json({
+          error: 'Please check your configured API key in Settings > Secrets.',
+        });
+        return;
+      }
+      console.error('Moodboard error:', errMsg);
+      res.status(502).json({ error: 'Unable to generate the AI moodboard right now.' });
     }
   });
 
